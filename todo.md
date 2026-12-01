@@ -174,7 +174,8 @@ Deliverable: TypeScript shell, WASM bindings, WebGL viewer, element selection.
 - [x] Checked from JavaScript under Node: the sample file summarizes, and bad input throws
 
 ### 2.3 glTF and viewer
-- [ ] Backend endpoint `GET /api/v1/projects/:pid/models/:mid/gltf` (export via tpt-c-gltf)
+- [x] `GET /api/v1/projects/{pid}/models/{mid}/gltf`: IFC parsed on each request with tpt-c-ifc (`element_meshes`), written with tpt-c-gltf (`export_meshes`). Tenant-scoped. Tested with the engine's extruded-geometry sample
+- [ ] Cache the glTF (or the parsed meshes) instead of re-parsing on each request. Re-parsing blocks the server's single-threaded runtime for large files. Move this to a worker or cache (Phase 4)
 - [ ] Custom WebGL2 renderer consuming glTF
 - [ ] Orbit / pan / zoom camera
 - [ ] Element selection (picking)

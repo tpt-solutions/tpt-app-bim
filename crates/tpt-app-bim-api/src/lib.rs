@@ -7,6 +7,7 @@
 //! - [`payload`]: nanojson payloads.
 
 pub mod bcf;
+pub mod gltf;
 pub mod handler;
 pub mod ifc;
 pub mod payload;

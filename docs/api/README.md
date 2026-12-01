@@ -80,8 +80,8 @@ Returns `200` with one model, or `404`.
 
 ## Not yet available
 
-- The IFC geometry and the neutral model are not returned by any endpoint yet.
-- glTF export, clash checks, BCF issues and WebSocket sync are in later phases (todo.md).
+- The neutral model is not returned by any endpoint yet. glTF below carries the geometry.
+- Clash checks and WebSocket sync are in later phases (todo.md).
 
 ## Issues
 
@@ -123,3 +123,10 @@ Returns `200` with `application/zip`: a BCF 2.1 container holding `bcf.version` 
 
 ### `POST /api/v1/projects/{pid}/issues/import` with `Content-Type: application/zip`
 Reads a container and creates one issue per topic in a single transaction, returning `201` with the new issues. If any topic is refused (a guid already in the project, a guid repeated in the container, an unsupported status, or a bad title), nothing is stored. The container is limited to 16 MiB, 1000 topics, 1 MiB per topic and 64 MiB uncompressed.
+
+## glTF
+
+### `GET /api/v1/projects/{pid}/models/{mid}/gltf`
+Returns `200` with `model/gltf+json`: one glTF node per element that has geometry, with the element name, and its category in the node's `extras`. The file is parsed again on each request, from the stored IFC. Nothing is cached yet. The response is `404` for another tenant's model, and `500` if the stored file cannot be read. Such a 500 is logged, not described to the client.
+
+Elements without geometry (for example, many of the sample files) produce no nodes.

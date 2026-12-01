@@ -103,6 +103,9 @@ impl Services for Unconfigured {
 }
 
 impl BlobStore for Unconfigured {
+    async fn get(&self, _key: &str) -> Result<Bytes, BlobError> {
+        match *self {}
+    }
     async fn put(&self, _key: &str, _body: Bytes) -> Result<(), BlobError> {
         match *self {}
     }
@@ -289,6 +292,15 @@ where
                 return unauthorized();
             };
             export_container(svc, &tenant, pid).await
+        }
+        (&Method::GET, ["api", "v1", "projects", pid, "models", mid, "gltf"]) => {
+            if !is_uuid(pid) || !is_uuid(mid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            model_gltf(svc, &tenant, mid).await
         }
         _ => error(StatusCode::NOT_FOUND, "not_found"),
     }
@@ -854,6 +866,38 @@ where
             json(StatusCode::CREATED, issues_to_json(&items))
         }
         Err(e) => repo_error(e),
+    }
+}
+
+/// glTF for one model. The stored IFC is parsed again on every request.
+/// The parse runs on the request's task, so very large models will hold up other requests until it is cached or moved to a worker (todo.md, Phase 4).
+async fn model_gltf<S: Services>(svc: &S, tenant: &str, model_id: &str) -> Response<Full<Bytes>> {
+    let record = match svc.models().get(tenant, model_id).await {
+        Ok(Some(record)) => record,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => return repo_error(e),
+    };
+    let bytes = match svc.blobs().get(&record.object_key).await {
+        Ok(b) => b,
+        Err(BlobError(msg)) => {
+            eprintln!("gltf: cannot read {}: {msg}", record.object_key);
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        eprintln!("gltf: stored file for model {model_id} is not UTF-8");
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    };
+    match crate::gltf::export(text) {
+        Ok(json) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "model/gltf+json")
+            .body(Full::new(Bytes::from(json)))
+            .expect("static response parts are valid"),
+        Err(e) => {
+            eprintln!("gltf: model {model_id}: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
     }
 }
 

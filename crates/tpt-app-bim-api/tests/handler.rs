@@ -37,6 +37,14 @@ struct FakeBlobs {
 }
 
 impl BlobStore for FakeBlobs {
+    async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(key)
+            .cloned()
+            .ok_or_else(|| BlobError(format!("no object {key}")))
+    }
     async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
         if self.fail_put.load(Ordering::SeqCst) {
             return Err(BlobError("injected failure".into()));
@@ -1272,4 +1280,79 @@ async fn bcf_container_with_unsupported_status_stores_nothing() {
     );
     assert!(String::from_utf8_lossy(&body).contains("invalid_status"));
     assert!(svc.models.issues.lock().unwrap().is_empty());
+}
+
+const EXTRUDED: &[u8] = include_bytes!("fixtures/extruded-walls-openings.ifc");
+
+#[tokio::test]
+async fn gltf_export_of_an_uploaded_model_is_tenant_scoped() {
+    let svc = Fake::new();
+    let (status, body) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let model_id = body
+        .split(r#""id":""#)
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap()
+        .to_string();
+
+    let uri = format!("/api/v1/projects/{PROJECT_A}/models/{model_id}/gltf");
+    let (status, json) = send(Some(&svc), Method::GET, &uri, Some(token(TENANT_A)), vec![]).await;
+    assert_eq!(status, StatusCode::OK, "{json}");
+    assert!(
+        json.contains("\"meshes\"") && json.contains("\"nodes\""),
+        "{json}"
+    );
+
+    let (status, _) = send(Some(&svc), Method::GET, &uri, Some(token(TENANT_B)), vec![]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(
+        Some(&svc),
+        Method::GET,
+        &format!("/api/v1/projects/{PROJECT_A}/models/00000000-0000-4000-8000-0000000000ff/gltf"),
+        Some(token(TENANT_A)),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn gltf_export_reports_a_missing_stored_file_as_internal() {
+    let svc = Fake::new();
+    let (_, body) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let model_id = body
+        .split(r#""id":""#)
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap()
+        .to_string();
+    svc.blobs.objects.lock().unwrap().clear();
+    let (status, json) = send(
+        Some(&svc),
+        Method::GET,
+        &format!("/api/v1/projects/{PROJECT_A}/models/{model_id}/gltf"),
+        Some(token(TENANT_A)),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR, "{json}");
+    assert!(
+        !json.contains("no object"),
+        "internal detail leaked: {json}"
+    );
 }

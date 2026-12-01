@@ -63,6 +63,13 @@ pub fn build(cfg: &ServiceConfig) -> Result<AppServices, Box<dyn Error>> {
 }
 
 impl BlobStore for S3Blobs {
+    async fn get(&self, key: &str) -> Result<Bytes, BlobError> {
+        self.store
+            .get(&self.bucket, key)
+            .await
+            .map_err(|e| BlobError(e.to_string()))
+    }
+
     async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
         self.store
             .put(&self.bucket, key, body)

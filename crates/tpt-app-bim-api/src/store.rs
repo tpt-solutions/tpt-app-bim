@@ -54,6 +54,7 @@ pub struct BlobError(pub String);
 /// Object storage port.
 pub trait BlobStore: Send + Sync {
     fn put(&self, key: &str, body: Bytes) -> impl Future<Output = Result<(), BlobError>> + Send;
+    fn get(&self, key: &str) -> impl Future<Output = Result<Bytes, BlobError>> + Send;
     fn delete(&self, key: &str) -> impl Future<Output = Result<(), BlobError>> + Send;
 }
 
