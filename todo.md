@@ -10,21 +10,22 @@ Legend: `[ ]` open · `[x]` done · `[?]` decision needed · `(wk N)` spec week 
 
 - [x] TLS terminates at ingress/load balancer; Postgres and object storage reached over private network without in-process TLS
 - [x] Object storage: thin SigV4 client over HTTP (no AWS SDK, no MIT-licensed S3 crate unless verified)
-- [x] JWT: `jsonwebtoken` v10 with `rust_crypto` feature, if verified ring-free in Phase 0
-- [x] serde: disable axum `json`/`query`/`form` features; transitive serde tolerated, not used in our code
+- [x] JWT: `jsonwebtoken` with `rust_crypto` feature (latest is 12.0.0, MIT; ring-free check pending in Phase 1)
+- [x] serde: banned in `deny.toml`; payloads use nanojson (ADR-0003)
+- [x] HTTP: hyper directly, not axum. axum 0.8 pulls Apache-only `sync_wrapper` (ADR-0004). **Deviates from spec §4; confirm.**
 - [x] Frontend: SolidJS + WebGL2 (WebGPU deferred)
 - [x] Clash workers: separate workers via `tpt-swarm` (spec recommendation), pending existence check
 - [x] Multi-tenancy: Postgres row-level security
 - [x] WASM bundle: feature-gate `tpt-c-*` crates
 - [x] Phase structure: Phase 0 bootstrap + spec Phases 1–4
-- [x] Copyright: "Copyright (c) TPT Solutions" (year assumed 2026)
+- [x] Copyright: "Copyright (c) TPT Solutions" (no year, matching tpt-construction's LICENSE-MIT)
 
 Still open (not answered, see tasks below):
 - [?] Postgres host: RDS, Supabase, or self-hosted
 - [?] JWT issuer: Supabase Auth, own issuer, or external IdP; HS256 vs asymmetric
-- [?] `nanojson` derive support (spec example uses derives despite "no proc-macros")
-- [?] tpt-construction location (sibling folder, git, crates.io) and readiness
-- [?] Existence/status of `tpt-c-events`, `tpt-c-sync`, `tpt-c-quantities`, `tpt-swarm`
+- [?] `nanojson` derive: a proc-macro `derive` feature (`nanojson-derive`) conflicts with spec "no proc-macros" (ADR-0003)
+- [?] tpt-construction: found at sibling `../tpt-construction` (50 crates); not yet wired in as a dependency
+- [?] `tpt-swarm`: not found among sibling folders
 - [?] Where offline/edge sync (`rusqlite` + CRDT via `tpt-c-sync`) is scheduled; not in spec milestones
 
 ---
@@ -32,51 +33,55 @@ Still open (not answered, see tasks below):
 ## Phase 0 — Bootstrap & License Gate (before any Rust code)
 
 ### 0.1 Verify upstream and dependencies
-- [ ] Resolve tpt-construction location and crate status (tpt-c-model, geometry, ifc, gltf, bcf, events, sync, quantities)
-- [ ] Confirm `tpt-swarm` exists and its status
-- [ ] Confirm `nanojson` crate: license, derive support, zero-dep claim
-- [ ] Verify `jsonwebtoken` v10 + `rust_crypto` is ring-free (`cargo tree`)
-- [ ] Verify rustls default providers (ring / aws-lc-rs) are excluded from tree; confirm no HTTPS client pulls webpki-roots
-- [ ] Verify `tokio-postgres` builds with no TLS feature
-- [ ] Verify `axum` builds with `json`/`query`/`form` disabled
+- [x] tpt-construction at sibling `../tpt-construction`; events, sync, quantities crates exist there
+- [ ] [?] Decide how tpt-app-bim consumes tpt-construction crates (path vs git vs crates.io); not needed in Phase 0
+- [x] `tpt-swarm` not present in the sibling folders; clash-worker design needs revisiting (Phase 3)
+- [x] `nanojson` 0.6.0 is MIT; `derive` is a proc-macro feature (open decision, ADR-0003)
+- [x] `jsonwebtoken` 12.0.0 is MIT with a `rust_crypto` backend; ring-free check needs `cargo tree` once it's a dependency (Phase 1)
+- [x] rustls default backend is `aws-lc-rs`, which the policy doesn't allow; no HTTPS client is in the tree (ADR-0002)
+- [ ] Verify `tokio-postgres` builds with no TLS feature (Phase 1, when added)
+- [x] axum rejected: depends on Apache-2.0-only `sync_wrapper`; hyper used instead (ADR-0004)
 
 ### 0.2 Repository bootstrap
-- [ ] Create repo and initial commit layout (`git init` on request)
-- [ ] Root `Cargo.toml` workspace with members from spec §3
-- [ ] Add `LICENSE-MIT` and `LICENSE-APACHE` at root (dual license)
-- [ ] Add `README.md` stating MIT OR Apache-2.0 and TPT Solutions
-- [ ] Add `.gitignore` (Rust, Node, WASM build output)
-- [ ] Create `docs/adr/` and `docs/api/` directories
-- [ ] ADR-0001: dual-license policy and no-Apache-only-deps rule
-- [ ] ADR-0002: TLS termination strategy (see Decisions Log)
-- [ ] ADR-0003: serde/proc-macro policy (nanojson payloads)
+- [x] Git repo initialized on `master`, initial commit `64c7d01`
+- [x] Root `Cargo.toml` workspace with members from spec §3
+- [x] `LICENSE-MIT` and `LICENSE-APACHE` at root (copied from tpt-construction)
+- [x] `README.md` stating MIT OR Apache-2.0 and TPT Solutions
+- [x] `.gitignore` (Rust, Node, WASM build output)
+- [x] `.gitattributes` forcing LF (tpt-construction notes CRLF breaks `cargo fmt --check`)
+- [x] `rustfmt.toml` and `clippy.toml` (MSRV 1.82, matching tpt-construction)
+- [x] `docs/adr/` and `docs/api/` directories
+- [x] ADR-0001: dual-license policy and no-Apache-only-deps rule
+- [x] ADR-0002: TLS termination strategy
+- [x] ADR-0003: serde/proc-macro policy (nanojson payloads)
+- [x] ADR-0004: HTTP stack is hyper, not axum
 
 ### 0.3 License and policy gate
-- [ ] Write `deny.toml` exactly per spec §5 (advisories, licenses allow-list, bans, sources)
-- [ ] Add `cargo deny check` to local workflow
-- [ ] `cargo deny check licenses` green on empty workspace
-- [ ] `cargo deny check bans` green on empty workspace
-- [ ] Verification checklist (spec §13): `cargo tree | grep -i openssl` empty
-- [ ] Verification checklist: `cargo tree | grep -i webpki-roots` empty
-- [ ] Verification checklist: `cargo tree | grep -i ring` empty
-- [ ] Manually verify license of every new dependency on crates.io (process doc)
+- [x] `deny.toml` per spec §5, adapted to cargo-deny 0.20: `unmaintained`/`vulnerability` keys removed (no longer valid); `serde`, `serde_json`, `sqlx` added to bans
+- [x] `cargo deny check` green on the workspace (advisories, bans, licenses, sources)
+- [x] Verification checklist (spec §13): `openssl` absent from tree
+- [x] Verification checklist: `webpki-roots` absent from tree
+- [x] Verification checklist: `ring` absent from tree
+- [x] `serde` and `sync_wrapper` absent from tree
+- [ ] Manually verify license of every new dependency on crates.io (process doc, ongoing)
 
 ### 0.4 Scripts and CI
-- [ ] `scripts/check-spdx-headers.sh` (SPDX header check on source files)
-- [ ] `scripts/check-workspace-members.sh` (workspace members match spec §3 layout)
-- [ ] `.github/workflows/ci.yml` exactly per spec §11
-- [ ] CI gate: `cargo fmt --all --check`
-- [ ] CI gate: `cargo clippy --all-targets --all-features -- -D warnings`
-- [ ] CI gate: `cargo test --workspace --all-features`
-- [ ] CI gate: `cargo doc --workspace --no-deps`
-- [ ] CI gate: `cargo deny check`
-- [ ] CI gate: SPDX and workspace-member scripts
-- [ ] CI green on empty workspace
+- [x] `scripts/check-spdx-headers.sh`
+- [x] `scripts/check-workspace-members.sh` (covers `crates/` and `apps/`)
+- [x] `.github/workflows/ci.yml` per spec §11, with the cargo-deny action
+- [x] CI gate: `cargo fmt --all --check` (passes locally)
+- [x] CI gate: `cargo clippy --all-targets --all-features -- -D warnings` (passes locally)
+- [x] CI gate: `cargo test --workspace --all-features` (passes locally)
+- [x] CI gate: `cargo doc --workspace --no-deps` (passes locally)
+- [x] CI gate: `cargo deny check` (passes locally)
+- [x] CI gate: SPDX and workspace-member scripts (pass locally)
+- [ ] CI green on GitHub (not yet pushed)
 
 ### 0.5 Skeleton crates
-- [ ] `tpt-app-bim-api` with `/health` endpoint (axum, tokio rt/net/sync/macros only)
-- [ ] `tpt-app-bim-server` binary wiring the API
-- [ ] Health endpoint integration test
+- [x] `tpt-app-bim-api` with `GET /health` on hyper (tokio rt/net/sync/macros only), 404 for unknown paths
+- [x] `tpt-app-bim-server` binary wiring the API (`TPT_BIND`, default `0.0.0.0:8080`); smoke-tested with curl
+- [x] Unit tests for health and 404 routes (3 tests in the api crate)
+- [x] Stub crates `tpt-app-bim-sync`, `-persist`, `-auth`, `-wasm` (empty, implemented in later phases)
 
 ---
 
@@ -106,8 +111,8 @@ Deliverable: workspace scaffolded, `tpt-app-bim-api` serves IFC upload + list, P
 ### 1.3 Auth
 - [ ] [?] Choose token issuer (Supabase Auth / own / external IdP)
 - [ ] [?] Choose signing algorithm (HS256 vs asymmetric)
-- [ ] `tpt-app-bim-auth` crate with `jsonwebtoken` v10 (`rust_crypto`)
-- [ ] Token validation middleware for axum
+- [ ] `tpt-app-bim-auth` crate with `jsonwebtoken` 12 (`rust_crypto`); ring-free check via `cargo deny`
+- [ ] Token validation as a hyper service layer (no axum)
 - [ ] Tenant claim extraction and enforcement
 - [ ] Project-scoped authorization checks
 - [ ] Auth unit tests (valid, expired, wrong tenant, malformed)
@@ -115,7 +120,7 @@ Deliverable: workspace scaffolded, `tpt-app-bim-api` serves IFC upload + list, P
 ### 1.4 Payloads
 - [ ] [?] Confirm `nanojson` derive mechanism
 - [ ] `ModelResponse` and other response types serialized via nanojson
-- [ ] Disable axum `json`/`query`/`form` features; confirm serde not used in our code
+- [ ] Confirm serde absent from the tree (`cargo deny` bans it)
 
 ### 1.5 HTTP API (Phase 1 subset)
 - [ ] `POST /api/v1/projects/:pid/models` — IFC upload to object storage, metadata to Postgres
