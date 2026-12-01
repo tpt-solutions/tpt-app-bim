@@ -37,6 +37,8 @@ pub struct ServiceConfig {
     pub s3_secret_key: String,
     pub s3_bucket: String,
     pub jwt_secret: Vec<u8>,
+    /// Required `iss` claim. Optional. See ADR-0009.
+    pub jwt_issuer: Option<String>,
 }
 
 // Redact secrets so a stray `{:?}` cannot leak them into logs.
@@ -139,6 +141,7 @@ pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, Confi
             s3_secret_key: get("TPT_S3_SECRET_KEY").expect("checked above"),
             s3_bucket: get("TPT_S3_BUCKET").expect("checked above"),
             jwt_secret,
+            jwt_issuer: get("TPT_JWT_ISSUER").filter(|s| !s.is_empty()),
         }),
     })
 }
@@ -183,6 +186,18 @@ mod tests {
         assert_eq!(s.pool_size, 8);
         assert_eq!(s.s3_region, "us-east-1");
         assert_eq!(s.jwt_secret, SECRET.as_bytes());
+        assert_eq!(s.jwt_issuer, None);
+    }
+
+    #[test]
+    fn issuer_is_read_when_set() {
+        let mut vars = full();
+        vars.push(("TPT_JWT_ISSUER", "https://issuer.example/auth/v1"));
+        let s = from_lookup(lookup(&vars)).unwrap().services.unwrap();
+        assert_eq!(
+            s.jwt_issuer.as_deref(),
+            Some("https://issuer.example/auth/v1")
+        );
     }
 
     #[test]

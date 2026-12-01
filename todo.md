@@ -27,10 +27,11 @@ Decided in the follow-up round (recommendations applied; reversible):
 - [x] Object-store TLS: `https://` rejected in the client (ADR-0002)
 
 Still open:
-- [?] JWT issuer: Supabase Auth, own issuer, or external IdP. Needed before any token is issued, and it may force asymmetric keys (ADR-0006)
+- [x] JWT issuer: Supabase Auth, with a tenant claim added by an auth hook. `TPT_JWT_ISSUER` checks the `iss` claim. Recommended default, so it is marked as a default: the Supabase signing scheme is not yet verified (ADR-0009)
+- [ ] Verify the Supabase signing scheme before go-live; asymmetric keys would need a new verifier (ADR-0009, ADR-0006)
 - [x] tpt-construction consumed as a git dependency pinned to `65bdf5d` (published master), with `allow-git` in `deny.toml` (ADR-0007). Its sibling checkout has unpushed commits, so it is not used
-- [?] Engine commit `cbd84ed` in the sibling checkout is unpushed. Push it, or the pin stays at `65bdf5d`
-- [?] Neutral-model persistence: IFC is stored and summarized, but the neutral model is not stored yet. Storing it needs a serializer; serde/serde_json in our code is not decided (ADR-0003)
+- [?] Engine commit `cbd84ed` in the sibling checkout is unpushed. Pushing to the engine repo is your call, so I have not pushed. The pin stays at `65bdf5d` until you do
+- [x] Neutral model is not persisted in Phase 1. The stored IFC is the source of truth, and the neutral model is re-derived with `tpt-c-ifc::to_model` when needed. No serializer is needed, so the serde question (ADR-0003) does not block anything. Caching it is a later optimization
 - [?] Offline/edge sync (`rusqlite` + CRDT via `tpt-c-sync`): not scheduled in the spec's milestones
 - [?] MinIO for the integration test: no instance is available here yet
 
@@ -130,9 +131,11 @@ Deliverable: workspace scaffolded, `tpt-app-bim-api` serves IFC upload + list, P
 - [x] Error model: `ErrorResponse` with fixed codes
 - [x] Handler tests against in-memory ports (12) and a full-stack test: real Postgres + signed loopback S3 + IFC + JWT (1)
 - [x] Projects endpoints: `POST /api/v1/projects` (strict body, name 1 to 200 chars), `GET /api/v1/projects`, `GET /api/v1/projects/{pid}`. Tenant-scoped, tested with fakes and over real Postgres
-- [ ] Neutral-model persistence (see Decisions Log)
+- [x] Neutral model: not persisted, by decision (see Decisions Log)
 - [x] API reference in `docs/api/README.md`: auth, error table, every route
-- [ ] Orphaned-blob sweep: a failed rollback is now logged with the key (stderr), but nothing removes it yet
+- [x] Orphaned blobs prevented by ordering: the row is inserted as `pending`, the blob is stored, then the row is marked `ready`. Clients see only ready models. A failed blob upload discards the pending row at once
+- [x] Sweep: `tpt-app-bim-server sweep` removes pending rows older than a grace period (default 1 hour, minimum 5 minutes) and their blobs. It deletes the blob first, so a failure leaves a retryable row. Tested with a real database and a loopback object store. CronJob in the manifest (ADR-0008)
+- [ ] Sweeper role with BYPASSRLS is created out of band. The role is documented, not provisioned
 
 ### 1.6 Packaging and deploy
 - [x] Server configuration from the environment (`apps/tpt-app-bim-server/src/config.rs`). Services are all-or-nothing and the secret length is checked. Secrets redacted in `Debug`
@@ -140,8 +143,10 @@ Deliverable: workspace scaffolded, `tpt-app-bim-api` serves IFC upload + list, P
 - [x] Dockerfile for `tpt-app-bim-server` (multi-stage, non-root). **Not built: no Docker daemon was available**
 - [x] `.dockerignore`
 - [x] Kubernetes manifests in `deploy/k8s/`: ConfigMap, Secret (placeholders only), Deployment (non-root, read-only root FS, health probes), Service. **Not validated against a cluster**
-- [ ] Migration runner: records applied versions and runs as a Job before rollout. `check-migrations.sh` is a test tool, not a runner
-- [ ] Kubernetes: a Job or network policy that makes the app role the only DB client
+- [x] Migration runner: `tpt-app-bim-server migrate`. Compiled-in SQL, `schema_migrations` with SHA-256 checksums, one transaction per migration, advisory lock for concurrent runs. A changed applied file is an error. Tested on a real database (apply, idempotent re-run, checksum mismatch, rollback)
+- [x] Migration Job in the Kubernetes manifest, with the owner URL in its own Secret that the app Deployment never mounts
+- [x] Network policy `deploy/k8s/network-policy.yaml`: Postgres accepts only pods labelled `tpt-app-bim/db-client=true` from namespace `tpt-app`. Assumes the namespaces `tpt-app` and `data`. **Not applied or validated**
+- [ ] `check-migrations.sh` and the CI `database` job now use the runner, then the SQL RLS checks. Not yet run on GitHub
 
 ---
 
@@ -150,17 +155,23 @@ Deliverable: workspace scaffolded, `tpt-app-bim-api` serves IFC upload + list, P
 Deliverable: TypeScript shell, WASM bindings, WebGL viewer, element selection.
 
 ### 2.1 Frontend shell
-- [ ] `apps/tpt-app-bim-web` scaffold: Vite + SolidJS (MIT)
-- [ ] Routing and project/model list views
-- [ ] Drag-and-drop IFC upload
-- [ ] Auth flow wired to backend token
+- [x] `apps/tpt-app-bim-web`: Vite 7.3.8 and solid-js 1.9.19, plain JavaScript with JSDoc (ADR-0010). No TypeScript, which is Apache-2.0 only
+- [x] Lockfile licenses checked: all MIT, ISC or BSD-3-Clause. Pinned versions are at least two weeks old
+- [x] Projects and models in one page: create and list projects, list models, open a project
+- [x] Drag-and-drop IFC upload. The file is previewed in the browser with the WASM module, then uploaded
+- [x] Auth: a bearer token is pasted into the page and kept in memory only. Nothing is written to storage
+- [x] Checked in headless Chrome against the real server and database: the token enables the buttons, projects load and are created, and the IFC preview shows the sample's name and 4 elements
+- [ ] Token from a real sign-in flow (depends on the Supabase auth hook, ADR-0009)
+- [ ] Browser checks are not in CI. The CI `web` job only builds
+- [ ] Model viewer and glTF: Phase 2.3
 
 ### 2.2 WASM bindings
-- [ ] `tpt-app-bim-wasm` crate targeting `wasm32-unknown-unknown`
-- [ ] `wasm-bindgen` glue (MIT OR Apache-2.0)
-- [ ] Feature-gated `tpt-c-*` dependencies (ifc, geometry, gltf) for bundle size
-- [ ] Serve with `application/wasm` MIME type
-- [ ] WASM bundle size budget and measurement
+- [x] `tpt-app-bim-wasm` crate builds for `wasm32-unknown-unknown` (CI step added)
+- [x] `wasm-bindgen` pinned to `=0.2.126`, the version of the installed CLI. The library and CLI must match exactly
+- [ ] Feature-gated `tpt-c-*` dependencies (ifc, geometry, gltf). Only `tpt-c-ifc` is in the bundle now, so the gating is not needed yet
+- [ ] Serve with `application/wasm` MIME type (needs the web app, Phase 2.1)
+- [x] Size measured for the IFC summary: 97 KB raw, 49 KB gzipped (release, unoptimized by wasm-opt, which is not installed). Budget not yet set
+- [x] Checked from JavaScript under Node: the sample file summarizes, and bad input throws
 
 ### 2.3 glTF and viewer
 - [ ] Backend endpoint `GET /api/v1/projects/:pid/models/:mid/gltf` (export via tpt-c-gltf)
@@ -186,10 +197,13 @@ Deliverable: clash job queue, BCF issue UI, WebSocket sync, e2e clash→issue→
 - [ ] Clash visualization in viewer
 
 ### 3.2 BCF issues
-- [ ] `POST`/`GET`/`PATCH` `/issues` endpoints
-- [ ] `POST /issues/import` (BCF via tpt-c-bcf)
-- [ ] `GET /issues/export` (BCF via tpt-c-bcf)
-- [ ] BCF issue creation from viewpoints
+- [x] `POST`, `GET` list and `PATCH` for issues under `/projects/{pid}/issues`. Tenant-scoped, with RLS over the issues table (migrations 0004 and 0005)
+- [x] Validation: title 1 to 200 characters, status from the four spec values, assignee must be a UUID. Tested with fakes and over HTTP on the real database
+- [x] Token `sub` must be a UUID, since `created_by` is a uuid column
+- [ ] Assignee must exist in a user directory. The directory does not exist yet
+- [ ] `POST /issues/import` (BCF via tpt-c-bcf). Not started. Check the pinned engine has the BCF API first
+- [ ] `GET /issues/export` (BCF via tpt-c-bcf). Not started
+- [ ] BCF issue creation from viewpoints (needs the viewer, Phase 2.3)
 - [ ] Issue UI: list, detail, status transitions (open | in_progress | resolved | closed)
 
 ### 3.3 WebSocket sync

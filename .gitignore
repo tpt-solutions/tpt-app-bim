@@ -33,3 +33,4 @@ Thumbs.db
 
 # Logs
 *.log
+apps/tpt-app-bim-web/src/wasm/

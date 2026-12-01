@@ -2,9 +2,9 @@
 //! HTTP handler tests against in-memory ports. No database or bucket is needed.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Mutex,
     },
 };
@@ -15,8 +15,8 @@ use http_body_util::{BodyExt, Full};
 use tpt_app_bim_api::{
     handle,
     store::{
-        BlobError, BlobStore, ModelRecord, ModelRepo, NewModel, ProjectRecord, ProjectRepo,
-        RepoError,
+        BlobError, BlobStore, IssuePatch, IssueRecord, IssueRepo, ModelRecord, ModelRepo, NewIssue,
+        NewModel, ProjectRecord, ProjectRepo, RepoError,
     },
     Services, Unconfigured,
 };
@@ -32,10 +32,15 @@ const UNKNOWN_PROJECT: &str = "00000000-0000-0000-0000-0000000000ff";
 #[derive(Default)]
 struct FakeBlobs {
     objects: Mutex<HashMap<String, Bytes>>,
+    /// When set, `put` fails, to exercise the upload's rollback path.
+    fail_put: AtomicBool,
 }
 
 impl BlobStore for FakeBlobs {
     async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
+        if self.fail_put.load(Ordering::SeqCst) {
+            return Err(BlobError("injected failure".into()));
+        }
         self.objects.lock().unwrap().insert(key.to_string(), body);
         Ok(())
     }
@@ -51,6 +56,10 @@ struct FakeRepo {
     projects: Mutex<Vec<(String, ProjectRecord)>>,
     /// (owning tenant, record)
     models: Mutex<Vec<(String, ModelRecord)>>,
+    /// Ids of models that are inserted but not yet ready.
+    pending: Mutex<HashSet<String>>,
+    /// (owning tenant, record)
+    issues: Mutex<Vec<(String, IssueRecord)>>,
 }
 
 impl FakeRepo {
@@ -117,26 +126,54 @@ impl ModelRepo for FakeRepo {
             created_at: "2026-12-02T00:00:00Z".into(),
         };
         models.push((tenant.to_string(), record.clone()));
+        self.pending.lock().unwrap().insert(m.id.clone());
         Ok(record)
     }
 
+    async fn mark_ready(&self, tenant: &str, model_id: &str) -> Result<(), RepoError> {
+        let owned = self
+            .models
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(t, r)| t == tenant && r.id == model_id);
+        if owned && self.pending.lock().unwrap().remove(model_id) {
+            Ok(())
+        } else {
+            Err(RepoError::NotVisible)
+        }
+    }
+
+    async fn discard(&self, tenant: &str, model_id: &str) -> Result<(), RepoError> {
+        let mut models = self.models.lock().unwrap();
+        let mut pending = self.pending.lock().unwrap();
+        if pending.contains(model_id) && models.iter().any(|(t, r)| t == tenant && r.id == model_id)
+        {
+            pending.remove(model_id);
+            models.retain(|(_, r)| r.id != model_id);
+        }
+        Ok(())
+    }
+
     async fn get(&self, tenant: &str, model_id: &str) -> Result<Option<ModelRecord>, RepoError> {
+        let pending = self.pending.lock().unwrap();
         Ok(self
             .models
             .lock()
             .unwrap()
             .iter()
-            .find(|(t, r)| t == tenant && r.id == model_id)
+            .find(|(t, r)| t == tenant && r.id == model_id && !pending.contains(&r.id))
             .map(|(_, r)| r.clone()))
     }
 
     async fn list(&self, tenant: &str, project_id: &str) -> Result<Vec<ModelRecord>, RepoError> {
+        let pending = self.pending.lock().unwrap();
         Ok(self
             .models
             .lock()
             .unwrap()
             .iter()
-            .filter(|(t, r)| t == tenant && r.project_id == project_id)
+            .filter(|(t, r)| t == tenant && r.project_id == project_id && !pending.contains(&r.id))
             .map(|(_, r)| r.clone())
             .collect())
     }
@@ -165,6 +202,8 @@ impl Fake {
                     },
                 )]),
                 models: Mutex::new(Vec::new()),
+                pending: Mutex::new(HashSet::new()),
+                issues: Mutex::new(Vec::new()),
             },
             ids: AtomicU64::new(1),
             max_upload: 64 * 1024 * 1024,
@@ -176,6 +215,11 @@ impl Services for Fake {
     type Blobs = FakeBlobs;
     type Models = FakeRepo;
     type Projects = FakeRepo;
+    type Issues = FakeRepo;
+
+    fn issues(&self) -> &FakeRepo {
+        &self.models
+    }
 
     fn projects(&self) -> &FakeRepo {
         &self.models
@@ -203,7 +247,9 @@ impl Services for Fake {
 }
 
 fn token(tenant: &str) -> String {
-    let payload = format!(r#"{{"sub":"user-1","tenant_id":"{tenant}","exp":2000000000}}"#);
+    let payload = format!(
+        r#"{{"sub":"00000000-0000-0000-0000-0000000000e1","tenant_id":"{tenant}","exp":2000000000}}"#
+    );
     format!("Bearer {}", sign_hs256(&payload, SECRET))
 }
 
@@ -297,7 +343,9 @@ async fn upload_requires_a_valid_token() {
     let wrong_secret = format!(
         "Bearer {}",
         sign_hs256(
-            &format!(r#"{{"sub":"u","tenant_id":"{TENANT_A}","exp":2000000000}}"#),
+            &format!(
+                r#"{{"sub":"00000000-0000-0000-0000-0000000000e2","tenant_id":"{TENANT_A}","exp":2000000000}}"#
+            ),
             b"not-the-secret"
         )
     );
@@ -314,7 +362,9 @@ async fn upload_requires_a_valid_token() {
     let expired = format!(
         "Bearer {}",
         sign_hs256(
-            &format!(r#"{{"sub":"u","tenant_id":"{TENANT_A}","exp":500}}"#),
+            &format!(
+                r#"{{"sub":"00000000-0000-0000-0000-0000000000e2","tenant_id":"{TENANT_A}","exp":500}}"#
+            ),
             SECRET
         )
     );
@@ -587,8 +637,342 @@ async fn project_routes_return_503_when_unconfigured() {
 }
 
 #[tokio::test]
+async fn upload_is_pending_until_the_blob_is_stored() {
+    let svc = Fake::new();
+
+    // A failed blob upload removes the pending row at once and never shows the model.
+    svc.blobs.fail_put.store(true, Ordering::SeqCst);
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        SAMPLE.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert!(
+        svc.models.models.lock().unwrap().is_empty(),
+        "pending row was not discarded"
+    );
+    assert!(svc.models.pending.lock().unwrap().is_empty());
+
+    // A successful upload leaves nothing pending and the model is listed.
+    svc.blobs.fail_put.store(false, Ordering::SeqCst);
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        SAMPLE.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(svc.models.pending.lock().unwrap().is_empty());
+    let (_, list) = send(
+        Some(&svc),
+        Method::GET,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        vec![],
+    )
+    .await;
+    assert!(list.contains("Riverside Office Building"), "{list}");
+}
+
+#[tokio::test]
 async fn unknown_routes_are_404() {
     let svc = Fake::new();
     let (status, _) = send(Some(&svc), Method::GET, "/nope", None, vec![]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+impl IssueRepo for FakeRepo {
+    async fn insert(&self, tenant: &str, i: &NewIssue) -> Result<IssueRecord, RepoError> {
+        if !self.owns(tenant, &i.project_id) {
+            return Err(RepoError::NotVisible);
+        }
+        let record = IssueRecord {
+            id: i.id.clone(),
+            project_id: i.project_id.clone(),
+            title: i.title.clone(),
+            status: "open".into(),
+            assigned_to: i.assigned_to.clone(),
+            created_by: i.created_by.clone(),
+            created_at: "2026-12-03T00:00:00Z".into(),
+            updated_at: "2026-12-03T00:00:00Z".into(),
+        };
+        self.issues
+            .lock()
+            .unwrap()
+            .push((tenant.to_string(), record.clone()));
+        Ok(record)
+    }
+
+    async fn list(&self, tenant: &str, project_id: &str) -> Result<Vec<IssueRecord>, RepoError> {
+        Ok(self
+            .issues
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, r)| t == tenant && r.project_id == project_id)
+            .map(|(_, r)| r.clone())
+            .collect())
+    }
+
+    async fn update(
+        &self,
+        tenant: &str,
+        issue_id: &str,
+        patch: &IssuePatch,
+    ) -> Result<IssueRecord, RepoError> {
+        let mut issues = self.issues.lock().unwrap();
+        let (_, record) = issues
+            .iter_mut()
+            .find(|(t, r)| t == tenant && r.id == issue_id)
+            .ok_or(RepoError::NotVisible)?;
+        if let Some(title) = &patch.title {
+            record.title = title.clone();
+        }
+        if let Some(status) = &patch.status {
+            record.status = status.clone();
+        }
+        if let Some(assigned) = &patch.assigned_to {
+            record.assigned_to = assigned.clone();
+        }
+        record.updated_at = "2026-12-03T01:00:00Z".into();
+        Ok(record.clone())
+    }
+}
+
+const USER_A: &str = "00000000-0000-0000-0000-0000000000e1";
+
+fn issues_uri(project: &str) -> String {
+    format!("/api/v1/projects/{project}/issues")
+}
+
+fn json_body(s: &str) -> Vec<u8> {
+    s.as_bytes().to_vec()
+}
+
+#[tokio::test]
+async fn issue_create_list_and_patch() {
+    let svc = Fake::new();
+    let (status, body) = send(
+        Some(&svc),
+        Method::POST,
+        &issues_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        json_body(r#"{"title":"  Slab edge clash  "}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(body.contains(r#""title":"Slab edge clash""#), "{body}");
+    assert!(body.contains(r#""status":"open""#), "{body}");
+    assert!(
+        body.contains(&format!(r#""created_by":"{USER_A}""#)),
+        "{body}"
+    );
+    assert!(body.contains(r#""assigned_to":null"#), "{body}");
+    let id = body
+        .split(r#""id":""#)
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("id")
+        .to_string();
+
+    let (status, list) = send(
+        Some(&svc),
+        Method::GET,
+        &issues_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list.starts_with('[') && list.contains(&id), "{list}");
+
+    // Status change only. Title and assignee stay as they were.
+    let patch_uri = format!("{}/{id}", issues_uri(PROJECT_A));
+    let (status, body) = send(
+        Some(&svc),
+        Method::PATCH,
+        &patch_uri,
+        Some(token(TENANT_A)),
+        json_body(r#"{"status":"resolved"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains(r#""status":"resolved""#) && body.contains(r#""title":"Slab edge clash""#),
+        "{body}"
+    );
+
+    // Assign, then unassign with null.
+    let assignee = "00000000-0000-0000-0000-0000000000a5";
+    let (status, body) = send(
+        Some(&svc),
+        Method::PATCH,
+        &patch_uri,
+        Some(token(TENANT_A)),
+        json_body(&format!(r#"{{"assigned_to":"{assignee}"}}"#)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(
+        body.contains(&format!(r#""assigned_to":"{assignee}""#)),
+        "{body}"
+    );
+    let (_, body) = send(
+        Some(&svc),
+        Method::PATCH,
+        &patch_uri,
+        Some(token(TENANT_A)),
+        json_body(r#"{"assigned_to":null}"#),
+    )
+    .await;
+    assert!(body.contains(r#""assigned_to":null"#), "{body}");
+}
+
+#[tokio::test]
+async fn issue_routes_refuse_bad_input() {
+    let svc = Fake::new();
+    let uri = issues_uri(PROJECT_A);
+    let cases: Vec<(Method, String, &str, StatusCode)> = vec![
+        (
+            Method::POST,
+            uri.clone(),
+            r#"{"title":"   "}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+        (Method::POST, uri.clone(), r#"{}"#, StatusCode::BAD_REQUEST),
+        (
+            Method::POST,
+            uri.clone(),
+            r#"{"title":"x","extra":1}"#,
+            StatusCode::BAD_REQUEST,
+        ),
+        (
+            Method::POST,
+            uri.clone(),
+            r#"{"title":"x","assigned_to":"not-a-uuid"}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ];
+    for (method, uri, body, expected) in cases {
+        let (status, text) = send(
+            Some(&svc),
+            method,
+            &uri,
+            Some(token(TENANT_A)),
+            json_body(body),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}: {text}");
+    }
+
+    // Create one good issue to patch.
+    let (_, created) = send(
+        Some(&svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_A)),
+        json_body(r#"{"title":"x"}"#),
+    )
+    .await;
+    let id = created
+        .split(r#""id":""#)
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap()
+        .to_string();
+    let patch_uri = format!("{uri}/{id}");
+    let patches = [
+        (r#"{}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#"{"status":"done"}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#"{"title":""}"#, StatusCode::UNPROCESSABLE_ENTITY),
+        (r#"{"status":null}"#, StatusCode::BAD_REQUEST),
+        (
+            r#"{"assigned_to":"nope"}"#,
+            StatusCode::UNPROCESSABLE_ENTITY,
+        ),
+    ];
+    for (body, expected) in patches {
+        let (status, text) = send(
+            Some(&svc),
+            Method::PATCH,
+            &patch_uri,
+            Some(token(TENANT_A)),
+            json_body(body),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn issues_are_tenant_scoped() {
+    let svc = Fake::new();
+    let uri = issues_uri(PROJECT_A);
+    let (_, created) = send(
+        Some(&svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_A)),
+        json_body(r#"{"title":"mine"}"#),
+    )
+    .await;
+    let id = created
+        .split(r#""id":""#)
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .unwrap()
+        .to_string();
+
+    // Tenant B cannot create into A's project, see A's issues, or change them.
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_B)),
+        json_body(r#"{"title":"x"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, list_b) = send(Some(&svc), Method::GET, &uri, Some(token(TENANT_B)), vec![]).await;
+    assert_eq!(list_b, "[]");
+    let (status, _) = send(
+        Some(&svc),
+        Method::PATCH,
+        &format!("{uri}/{id}"),
+        Some(token(TENANT_B)),
+        json_body(r#"{"status":"closed"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn token_subject_must_be_a_uuid() {
+    let svc = Fake::new();
+    let payload = format!(r#"{{"sub":"user-1","tenant_id":"{TENANT_A}","exp":2000000000}}"#);
+    let auth = format!("Bearer {}", sign_hs256(&payload, SECRET));
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &issues_uri(PROJECT_A),
+        Some(auth.clone()),
+        json_body(r#"{"title":"x"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send(
+        Some(&svc),
+        Method::GET,
+        "/api/v1/projects",
+        Some(auth),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
 }

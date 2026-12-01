@@ -3,8 +3,12 @@
 -- isolation as the non-superuser role tpt_app, which RLS applies to.
 \set ON_ERROR_STOP on
 
-DROP ROLE IF EXISTS tpt_app;
-CREATE ROLE tpt_app NOLOGIN;
+-- Roles are cluster-wide and may already exist with grants elsewhere, so never drop them.
+DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'tpt_app') THEN
+        CREATE ROLE tpt_app NOLOGIN;
+    END IF;
+END $$;
 GRANT SELECT, INSERT, UPDATE, DELETE ON projects, models, clash_checks, issues TO tpt_app;
 
 INSERT INTO projects (id, name, tenant_id) VALUES

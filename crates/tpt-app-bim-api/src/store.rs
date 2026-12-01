@@ -77,12 +77,28 @@ pub trait ProjectRepo: Send + Sync {
 }
 
 /// Model repository port. Every call is scoped to one tenant.
+///
+/// A model is inserted `pending`, is hidden from `get` and `list` while pending,
+/// and becomes visible once [`ModelRepo::mark_ready`] succeeds.
 pub trait ModelRepo: Send + Sync {
+    /// Insert as pending. Fails with `NotVisible` if the project is not the tenant's.
     fn insert(
         &self,
         tenant: &str,
         model: &NewModel,
     ) -> impl Future<Output = Result<ModelRecord, RepoError>> + Send;
+    /// Make a pending model visible. Fails with `NotVisible` if there is no pending row for the tenant.
+    fn mark_ready(
+        &self,
+        tenant: &str,
+        model_id: &str,
+    ) -> impl Future<Output = Result<(), RepoError>> + Send;
+    /// Delete a pending model after a failed upload. Ready models are not touched.
+    fn discard(
+        &self,
+        tenant: &str,
+        model_id: &str,
+    ) -> impl Future<Output = Result<(), RepoError>> + Send;
     fn get(
         &self,
         tenant: &str,
@@ -93,4 +109,57 @@ pub trait ModelRepo: Send + Sync {
         tenant: &str,
         project_id: &str,
     ) -> impl Future<Output = Result<Vec<ModelRecord>, RepoError>> + Send;
+}
+
+/// An issue as the API sees it (BCF-style coordination item, spec §8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueRecord {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub status: String,
+    pub assigned_to: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// Data for a new issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewIssue {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub created_by: String,
+    pub assigned_to: Option<String>,
+}
+
+/// A partial update. `None` leaves a field unchanged. For `assigned_to`, `Some(None)` unassigns.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IssuePatch {
+    pub title: Option<String>,
+    pub status: Option<String>,
+    pub assigned_to: Option<Option<String>>,
+}
+
+/// Issue repository port. Every call is scoped to one tenant.
+pub trait IssueRepo: Send + Sync {
+    /// Fails with `NotVisible` if the project is not the tenant's.
+    fn insert(
+        &self,
+        tenant: &str,
+        issue: &NewIssue,
+    ) -> impl Future<Output = Result<IssueRecord, RepoError>> + Send;
+    fn list(
+        &self,
+        tenant: &str,
+        project_id: &str,
+    ) -> impl Future<Output = Result<Vec<IssueRecord>, RepoError>> + Send;
+    /// Fails with `NotVisible` if the issue does not exist or is not the tenant's.
+    fn update(
+        &self,
+        tenant: &str,
+        issue_id: &str,
+        patch: &IssuePatch,
+    ) -> impl Future<Output = Result<IssueRecord, RepoError>> + Send;
 }

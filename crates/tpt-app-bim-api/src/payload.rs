@@ -215,6 +215,168 @@ pub fn projects_to_json(items: &[ProjectResponse]) -> String {
     .expect("project list always encodes")
 }
 
+/// Request body for creating an issue (`POST /api/v1/projects/:pid/issues`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueCreate {
+    pub title: String,
+    pub assigned_to: Option<String>,
+}
+
+impl IssueCreate {
+    pub fn from_json(src: &[u8]) -> Result<Self, PayloadError> {
+        let mut fields = decode_nullable_strings(src, &["title", "assigned_to"])?;
+        let title = take_required(&mut fields, "title")?
+            .ok_or_else(|| PayloadError("field `title` must be a string".into()))?;
+        let assigned_to = take_optional(&mut fields, "assigned_to");
+        Ok(Self {
+            title,
+            assigned_to: assigned_to.flatten(),
+        })
+    }
+}
+
+/// Request body for updating an issue. Absent fields are left unchanged.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueUpdate {
+    pub title: Option<String>,
+    pub status: Option<String>,
+    /// `Some(None)` unassigns, `Some(Some(id))` assigns, `None` leaves it alone.
+    pub assigned_to: Option<Option<String>>,
+}
+
+impl IssueUpdate {
+    pub fn from_json(src: &[u8]) -> Result<Self, PayloadError> {
+        let mut fields = decode_nullable_strings(src, &["title", "status", "assigned_to"])?;
+        let title = take_required(&mut fields, "title")?;
+        let status = take_required(&mut fields, "status")?;
+        let assigned_to = take_optional(&mut fields, "assigned_to");
+        Ok(Self {
+            title,
+            status,
+            assigned_to,
+        })
+    }
+}
+
+/// Response for an issue.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueResponse {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub status: String,
+    pub assigned_to: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+impl IssueResponse {
+    pub fn to_json(&self) -> String {
+        issue_object(self)
+    }
+}
+
+/// Encode a list of issues as a JSON array.
+pub fn issues_to_json(items: &[IssueResponse]) -> String {
+    nanojson::stringify_as(|s| {
+        s.array_begin()?;
+        for item in items {
+            write_issue(s, item)?;
+        }
+        s.array_end()
+    })
+    .expect("issue list always encodes")
+}
+
+fn issue_object(item: &IssueResponse) -> String {
+    nanojson::stringify_as(|s| write_issue(s, item)).expect("flat object always encodes")
+}
+
+fn write_issue<W: nanojson::Write>(
+    s: &mut nanojson::Serializer<W>,
+    item: &IssueResponse,
+) -> Result<(), nanojson::SerializeError<W::Error>> {
+    s.object_begin()?;
+    s.member("id")?;
+    s.string(&item.id)?;
+    s.member("project_id")?;
+    s.string(&item.project_id)?;
+    s.member("title")?;
+    s.string(&item.title)?;
+    s.member("status")?;
+    s.string(&item.status)?;
+    s.member("assigned_to")?;
+    match &item.assigned_to {
+        Some(v) => s.string(v)?,
+        None => s.null()?,
+    }
+    s.member("created_by")?;
+    s.string(&item.created_by)?;
+    s.member("created_at")?;
+    s.string(&item.created_at)?;
+    s.member("updated_at")?;
+    s.string(&item.updated_at)?;
+    s.object_end()
+}
+
+/// One field of a nullable-string object: its name, and the value once seen (`Some(None)` for null).
+type Field = (&'static str, Option<Option<String>>);
+
+/// Parse an object whose allowed fields hold a string or null. Unknown and duplicate keys are rejected.
+/// Returns each field with `None` for null and `Some(value)` for a string.
+fn decode_nullable_strings(
+    src: &[u8],
+    allowed: &'static [&'static str],
+) -> Result<Vec<Field>, PayloadError> {
+    let pairs: Vec<(String, Option<String>)> = nanojson::parse_as(src, |p| {
+        let mut out = Vec::new();
+        p.object_begin()?;
+        while let Some(key) = p.member_decoded()?.map(str::to_owned) {
+            let value = if p.is_null_ahead() {
+                p.null()?;
+                None
+            } else {
+                Some(p.string()?.to_owned())
+            };
+            out.push((key, value));
+        }
+        p.object_end()?;
+        Ok(out)
+    })
+    .map_err(|e| PayloadError(e.to_string()))?;
+
+    let mut result: Vec<Field> = allowed.iter().map(|k| (*k, None)).collect();
+    for (key, value) in pairs {
+        let slot = allowed
+            .iter()
+            .position(|k| *k == key)
+            .ok_or_else(|| PayloadError(format!("unknown field `{key}`")))?;
+        if result[slot].1.is_some() {
+            return Err(PayloadError(format!("duplicate field `{key}`")));
+        }
+        result[slot].1 = Some(value);
+    }
+    Ok(result)
+}
+
+/// A field that must be a string when present. `Ok(None)` if absent or null.
+fn take_required(fields: &mut [Field], key: &str) -> Result<Option<String>, PayloadError> {
+    match take_optional(fields, key) {
+        None => Ok(None),
+        Some(None) => Err(PayloadError(format!("field `{key}` must be a string"))),
+        Some(Some(v)) => Ok(Some(v)),
+    }
+}
+
+/// A nullable field: `None` if absent, `Some(None)` if null, `Some(Some(v))` if a string.
+fn take_optional(fields: &mut [Field], key: &str) -> Option<Option<String>> {
+    fields
+        .iter_mut()
+        .find(|(k, _)| *k == key)
+        .and_then(|(_, v)| v.take())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

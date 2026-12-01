@@ -9,6 +9,8 @@ failed=0
 
 for dir in crates/*/ apps/*/; do
     [ -d "$dir" ] || continue
+    # Only Rust crates belong in [workspace] members. apps/tpt-app-bim-web is an npm project.
+    [ -f "${dir}Cargo.toml" ] || continue
     name=${dir%/}
     if ! grep -q "\"$name\"" <<<"$members"; then
         echo "ERROR: $name exists but is not listed in [workspace] members" >&2

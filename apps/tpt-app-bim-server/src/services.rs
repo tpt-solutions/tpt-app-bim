@@ -10,15 +10,15 @@ use std::{
 use bytes::Bytes;
 use tpt_app_bim_api::{
     store::{
-        BlobError, BlobStore, ModelRecord, ModelRepo, NewModel, ProjectRecord, ProjectRepo,
-        RepoError,
+        BlobError, BlobStore, IssuePatch, IssueRecord, IssueRepo, ModelRecord, ModelRepo, NewIssue,
+        NewModel, ProjectRecord, ProjectRepo, RepoError,
     },
     Services,
 };
 use tpt_app_bim_auth::Validator;
 use tpt_app_bim_persist::{
     object_store::{ObjectStore, ObjectStoreConfig},
-    postgres::{pool, Db, DbError, ModelRow, ProjectRow},
+    postgres::{pool, Db, DbError, IssueRow, ModelRow, ProjectRow},
     sigv4::Credentials,
 };
 
@@ -50,7 +50,10 @@ pub fn build(cfg: &ServiceConfig) -> Result<AppServices, Box<dyn Error>> {
         credentials: Credentials::new(cfg.s3_access_key.clone(), cfg.s3_secret_key.clone()),
     })?;
     Ok(AppServices {
-        validator: Validator::new(&cfg.jwt_secret),
+        validator: match &cfg.jwt_issuer {
+            Some(iss) => Validator::new(&cfg.jwt_secret).with_issuer(iss.clone()),
+            None => Validator::new(&cfg.jwt_secret),
+        },
         blobs: S3Blobs {
             store,
             bucket: cfg.s3_bucket.clone(),
@@ -101,7 +104,77 @@ impl ProjectRepo for PgAdapter {
     }
 }
 
+impl IssueRepo for PgAdapter {
+    async fn insert(&self, tenant: &str, i: &NewIssue) -> Result<IssueRecord, RepoError> {
+        self.db
+            .create_issue(
+                tenant,
+                &i.id,
+                &i.project_id,
+                &i.title,
+                &i.created_by,
+                i.assigned_to.as_deref(),
+            )
+            .await
+            .map(issue_record)
+            .map_err(to_repo_error)
+    }
+
+    async fn list(&self, tenant: &str, project_id: &str) -> Result<Vec<IssueRecord>, RepoError> {
+        self.db
+            .list_issues(tenant, project_id)
+            .await
+            .map(|rows| rows.into_iter().map(issue_record).collect())
+            .map_err(to_repo_error)
+    }
+
+    async fn update(
+        &self,
+        tenant: &str,
+        issue_id: &str,
+        patch: &IssuePatch,
+    ) -> Result<IssueRecord, RepoError> {
+        // Split the nested Option: the outer says whether to change assigned_to, the inner is the value.
+        let (assign, assigned_to) = match &patch.assigned_to {
+            None => (false, None),
+            Some(v) => (true, v.as_deref()),
+        };
+        match self
+            .db
+            .update_issue(
+                tenant,
+                issue_id,
+                patch.title.as_deref(),
+                patch.status.as_deref(),
+                assign,
+                assigned_to,
+            )
+            .await
+        {
+            Ok(Some(row)) => Ok(issue_record(row)),
+            Ok(None) => Err(RepoError::NotVisible),
+            Err(e) => Err(to_repo_error(e)),
+        }
+    }
+}
+
 impl ModelRepo for PgAdapter {
+    async fn mark_ready(&self, tenant: &str, model_id: &str) -> Result<(), RepoError> {
+        match self.db.mark_model_ready(tenant, model_id).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(RepoError::NotVisible),
+            Err(e) => Err(to_repo_error(e)),
+        }
+    }
+
+    async fn discard(&self, tenant: &str, model_id: &str) -> Result<(), RepoError> {
+        self.db
+            .discard_pending_model(tenant, model_id)
+            .await
+            .map(|_| ())
+            .map_err(to_repo_error)
+    }
+
     async fn insert(&self, tenant: &str, m: &NewModel) -> Result<ModelRecord, RepoError> {
         self.db
             .create_model(tenant, &m.id, &m.project_id, &m.name, &m.object_key)
@@ -131,6 +204,11 @@ impl Services for AppServices {
     type Blobs = S3Blobs;
     type Models = PgAdapter;
     type Projects = PgAdapter;
+    type Issues = PgAdapter;
+
+    fn issues(&self) -> &PgAdapter {
+        &self.pg
+    }
 
     fn validator(&self) -> &Validator {
         &self.validator
@@ -152,6 +230,19 @@ impl Services for AppServices {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0)
+    }
+}
+
+fn issue_record(r: IssueRow) -> IssueRecord {
+    IssueRecord {
+        id: r.id,
+        project_id: r.project_id,
+        title: r.title,
+        status: r.status,
+        assigned_to: r.assigned_to,
+        created_by: r.created_by,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
     }
 }
 

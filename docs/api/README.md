@@ -60,6 +60,8 @@ Returns `200` with one project, or `404`.
 ## Models
 
 ### `POST /api/v1/projects/{pid}/models`
+A model is listed or fetched only after its file is stored. Until then it is pending and invisible. A failed upload leaves nothing behind.
+
 Body: the raw IFC file (STEP, UTF-8). The server checks it parses, stores it in object storage, and records it.
 The model is named after the IFC `IfcProject`.
 
@@ -80,3 +82,24 @@ Returns `200` with one model, or `404`.
 
 - The IFC geometry and the neutral model are not returned by any endpoint yet.
 - glTF export, clash checks, BCF issues and WebSocket sync are in later phases (todo.md).
+
+## Issues
+
+Issues are coordination items, the core of BCF. Statuses are `open`, `in_progress`, `resolved` and `closed`. Any status may follow any other. Each issue records who created it (`created_by`, the token's `sub`).
+
+### `POST /api/v1/projects/{pid}/issues`
+Body: `{"title": "Beam clash", "assigned_to": "<user uuid>"}`. `assigned_to` is optional. The title is trimmed and must be 1 to 200 characters. Returns `201` with the issue, status `open`.
+
+### `GET /api/v1/projects/{pid}/issues`
+Returns `200` with the project's issues, oldest first.
+
+### `PATCH /api/v1/projects/{pid}/issues/{iid}`
+Body: any of `title`, `status`, `assigned_to`. Absent fields are unchanged. `"assigned_to": null` unassigns. Send at least one field, or get `422 empty_patch`. Returns `200` with the updated issue.
+
+Issue errors: `422 invalid_title`, `422 invalid_status`, `422 invalid_assignee` (not a UUID), `422 empty_patch`, and `404` for an issue in another tenant's project.
+
+`assigned_to` is not checked against the users that exist. That check needs a user directory, which is not built yet.
+
+## Token subject
+
+The token's `sub` must be a UUID as well as `tenant_id`. Other tokens get `401`. This matches the uuid columns in the database.

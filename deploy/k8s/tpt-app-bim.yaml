@@ -6,8 +6,8 @@
 #   kubectl create secret generic tpt-app-bim-secrets --from-literal=...
 # Never commit real values.
 #
-# Not included yet: a migration runner Job. The migrations in migrations/ are plain
-# SQL with no version tracking. A runner that records applied versions is still to be built (todo.md).
+# The migration Job runs `tpt-app-bim-server migrate` with the schema owner's URL. Run it
+# to completion before rolling out the Deployment. The app itself never gets the owner role.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -30,6 +30,50 @@ stringData:
   TPT_S3_SECRET_KEY: "REPLACE_ME"
   TPT_JWT_SECRET: "REPLACE_ME_WITH_AT_LEAST_32_RANDOM_BYTES"
 ---
+# Separate Secret: only the migration Job mounts it. The server Deployment must not,
+# so the app pods never hold the schema owner's credentials.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tpt-app-bim-migrate-secret
+type: Opaque
+stringData:
+  TPT_MIGRATION_DATABASE_URL: "postgres://tpt_owner@postgres.data.svc.cluster.local:5432/tpt"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: tpt-app-bim-migrate
+spec:
+  backoffLimit: 2
+  template:
+    metadata:
+      labels:
+        app: tpt-app-bim-migrate
+        tpt-app-bim/db-client: "true"
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: migrate
+          image: ghcr.io/tpt-solutions/tpt-app-bim-server:REPLACE_TAG
+          args: ["migrate"]
+          env:
+            - name: TPT_MIGRATION_DATABASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: tpt-app-bim-migrate-secret
+                  key: TPT_MIGRATION_DATABASE_URL
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -45,6 +89,7 @@ spec:
     metadata:
       labels:
         app: tpt-app-bim-server
+        tpt-app-bim/db-client: "true"
     spec:
       securityContext:
         runAsNonRoot: true
@@ -95,3 +140,52 @@ spec:
     - name: http
       port: 80
       targetPort: http
+---
+# Separate Secret for the sweeper, which needs BYPASSRLS (ADR-0008). Only the CronJob mounts it.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tpt-app-bim-sweep-secret
+type: Opaque
+stringData:
+  TPT_SWEEP_DATABASE_URL: "postgres://tpt_sweeper@postgres.data.svc.cluster.local:5432/tpt"
+---
+# Removes pending models left by interrupted uploads, with their blobs (see sweep.rs).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: tpt-app-bim-sweep
+spec:
+  schedule: "*/30 * * * *"
+  concurrencyPolicy: Forbid
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      template:
+        metadata:
+          labels:
+            app: tpt-app-bim-sweep
+            tpt-app-bim/db-client: "true"
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: sweep
+              image: ghcr.io/tpt-solutions/tpt-app-bim-server:REPLACE_TAG
+              args: ["sweep"]
+              envFrom:
+                - configMapRef:
+                    name: tpt-app-bim-config
+                - secretRef:
+                    name: tpt-app-bim-secrets
+                - secretRef:
+                    name: tpt-app-bim-sweep-secret
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]

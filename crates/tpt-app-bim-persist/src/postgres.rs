@@ -31,6 +31,26 @@ pub struct ModelRow {
     pub created_at: String,
 }
 
+/// An issue as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IssueRow {
+    pub id: String,
+    pub project_id: String,
+    pub title: String,
+    pub status: String,
+    pub assigned_to: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// A pending model the sweeper may remove: its id and the object it points at.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingModel {
+    pub id: String,
+    pub object_key: String,
+}
+
 /// Errors from the Postgres adapter.
 #[derive(Debug)]
 pub enum DbError {
@@ -149,7 +169,8 @@ impl Db {
             .collect())
     }
 
-    /// Insert a model. Fails with `Forbidden` if the project is not visible to `tenant`.
+    /// Insert a model as `pending`. It stays invisible to clients until
+    /// [`Db::mark_model_ready`]. Fails with `Forbidden` if the project is not visible to `tenant`.
     pub async fn create_model(
         &self,
         tenant: &str,
@@ -163,14 +184,44 @@ impl Db {
         set_tenant(&tx, tenant).await?;
         let row = tx
             .query_one(
-                "INSERT INTO models (id, project_id, name, object_key) \
-                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4) \
+                "INSERT INTO models (id, project_id, name, object_key, status) \
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, $4, 'pending') \
                  RETURNING id::text, project_id::text, name, object_key, created_at::text",
                 &[&id, &project_id, &name, &object_key],
             )
             .await?;
         tx.commit().await?;
         Ok(model_from_row(&row))
+    }
+
+    /// Make a pending model visible. Returns `false` if there is no pending row for `tenant`.
+    pub async fn mark_model_ready(&self, tenant: &str, id: &str) -> Result<bool, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let updated = tx
+            .execute(
+                "UPDATE models SET status = 'ready' WHERE id = $1::text::uuid AND status = 'pending'",
+                &[&id],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(updated == 1)
+    }
+
+    /// Delete a pending model after its upload failed. Ready models are never removed here.
+    pub async fn discard_pending_model(&self, tenant: &str, id: &str) -> Result<bool, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let deleted = tx
+            .execute(
+                "DELETE FROM models WHERE id = $1::text::uuid AND status = 'pending'",
+                &[&id],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(deleted == 1)
     }
 
     pub async fn list_models(
@@ -184,7 +235,8 @@ impl Db {
         let rows = tx
             .query(
                 "SELECT id::text, project_id::text, name, object_key, created_at::text \
-                 FROM models WHERE project_id = $1::text::uuid ORDER BY created_at, id",
+                 FROM models WHERE project_id = $1::text::uuid AND status = 'ready' \
+                 ORDER BY created_at, id",
                 &[&project_id],
             )
             .await?;
@@ -192,7 +244,7 @@ impl Db {
         Ok(rows.iter().map(model_from_row).collect())
     }
 
-    /// Fetch one model. `None` if it does not exist or is not visible to `tenant`.
+    /// Fetch one ready model. `None` if it does not exist, is still pending, or is not visible to `tenant`.
     pub async fn get_model(
         &self,
         tenant: &str,
@@ -204,7 +256,7 @@ impl Db {
         let row = tx
             .query_opt(
                 "SELECT id::text, project_id::text, name, object_key, created_at::text \
-                 FROM models WHERE id = $1::text::uuid",
+                 FROM models WHERE id = $1::text::uuid AND status = 'ready'",
                 &[&model_id],
             )
             .await?;
@@ -212,11 +264,138 @@ impl Db {
         Ok(row.as_ref().map(model_from_row))
     }
 
+    /// Pending models older than `older_than_secs`, across all tenants. For the sweeper only.
+    /// It runs without a tenant, so the role must have BYPASSRLS (see ADR-0008).
+    pub async fn stale_pending_models(
+        &self,
+        older_than_secs: i64,
+    ) -> Result<Vec<PendingModel>, DbError> {
+        let client = self.checkout().await?;
+        let rows = client
+            .query(
+                "SELECT id::text, object_key FROM models \
+                 WHERE status = 'pending' AND created_at < NOW() - make_interval(secs => $1) \
+                 ORDER BY created_at LIMIT 500",
+                &[&(older_than_secs as f64)],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| PendingModel {
+                id: r.get(0),
+                object_key: r.get(1),
+            })
+            .collect())
+    }
+
+    /// Delete one stale pending row. Only pending rows qualify, so a ready model cannot be removed here.
+    pub async fn delete_stale_pending(&self, id: &str) -> Result<bool, DbError> {
+        let client = self.checkout().await?;
+        let deleted = client
+            .execute(
+                "DELETE FROM models WHERE id = $1::text::uuid AND status = 'pending'",
+                &[&id],
+            )
+            .await?;
+        Ok(deleted == 1)
+    }
+
+    /// Insert an issue with status `open`. Fails with `Forbidden` if the project is not visible to `tenant`.
+    pub async fn create_issue(
+        &self,
+        tenant: &str,
+        id: &str,
+        project_id: &str,
+        title: &str,
+        created_by: &str,
+        assigned_to: Option<&str>,
+    ) -> Result<IssueRow, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let row = tx
+            .query_one(
+                "INSERT INTO issues (id, project_id, title, status, assigned_to, created_by) \
+                 VALUES ($1::text::uuid, $2::text::uuid, $3, 'open', $4::text::uuid, $5::text::uuid) \
+                 RETURNING id::text, project_id::text, title, status, assigned_to::text, \
+                           created_by::text, created_at::text, updated_at::text",
+                &[&id, &project_id, &title, &assigned_to, &created_by],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(issue_from_row(&row))
+    }
+
+    pub async fn list_issues(
+        &self,
+        tenant: &str,
+        project_id: &str,
+    ) -> Result<Vec<IssueRow>, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let rows = tx
+            .query(
+                "SELECT id::text, project_id::text, title, status, assigned_to::text, \
+                        created_by::text, created_at::text, updated_at::text \
+                 FROM issues WHERE project_id = $1::text::uuid ORDER BY created_at, id",
+                &[&project_id],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(rows.iter().map(issue_from_row).collect())
+    }
+
+    /// Apply a partial update. `None` for `title` or `status` leaves it unchanged. `assign` says
+    /// whether `assigned_to` is being changed, and a `None` value then unassigns. `Ok(None)` if the
+    /// issue does not exist or is not visible to `tenant`.
+    pub async fn update_issue(
+        &self,
+        tenant: &str,
+        id: &str,
+        title: Option<&str>,
+        status: Option<&str>,
+        assign: bool,
+        assigned_to: Option<&str>,
+    ) -> Result<Option<IssueRow>, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let row = tx
+            .query_opt(
+                "UPDATE issues SET \
+                     title = COALESCE($2, title), \
+                     status = COALESCE($3, status), \
+                     assigned_to = CASE WHEN $4 THEN $5::text::uuid ELSE assigned_to END, \
+                     updated_at = NOW() \
+                 WHERE id = $1::text::uuid \
+                 RETURNING id::text, project_id::text, title, status, assigned_to::text, \
+                           created_by::text, created_at::text, updated_at::text",
+                &[&id, &title, &status, &assign, &assigned_to],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(row.as_ref().map(issue_from_row))
+    }
+
     async fn checkout(&self) -> Result<deadpool_postgres::Object, DbError> {
         self.pool
             .get()
             .await
             .map_err(|e| DbError::Pool(e.to_string()))
+    }
+}
+
+fn issue_from_row(r: &tokio_postgres::Row) -> IssueRow {
+    IssueRow {
+        id: r.get(0),
+        project_id: r.get(1),
+        title: r.get(2),
+        status: r.get(3),
+        assigned_to: r.get(4),
+        created_by: r.get(5),
+        created_at: r.get(6),
+        updated_at: r.get(7),
     }
 }
 

@@ -13,9 +13,12 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
       - run: cargo fmt --all --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
       - run: cargo test --workspace --all-features
+      - name: WASM build (spec §9 target)
+        run: cargo build -p tpt-app-bim-wasm --target wasm32-unknown-unknown --release
       - run: cargo doc --workspace --no-deps
       - uses: EmbarkStudios/cargo-deny-action@v2
         with:
@@ -47,7 +50,24 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Apply migrations and SQL checks
+      - name: Apply migrations with the runner, then SQL RLS checks
         run: ./scripts/check-migrations.sh
       - name: Database-backed tests
         run: cargo test --workspace --all-features
+
+  # Frontend build. The WASM glue must come from the same wasm-bindgen version as the crate (=0.2.126).
+  web:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install wasm-bindgen CLI at the crate's pinned version
+        run: cargo install wasm-bindgen-cli --version 0.2.126 --locked
+      - run: npm ci --prefix apps/tpt-app-bim-web
+      - run: npm run wasm --prefix apps/tpt-app-bim-web
+      - run: npm run build --prefix apps/tpt-app-bim-web

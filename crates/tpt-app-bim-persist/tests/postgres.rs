@@ -17,14 +17,6 @@ const PROJECT: &str = "00000000-0000-0000-0000-000000000010";
 const MODEL: &str = "00000000-0000-0000-0000-000000000020";
 const APP_ROLE: &str = "tpt_app_test";
 
-const MIGRATIONS: &[&str] = &[
-    include_str!("../../../migrations/0001_projects.sql"),
-    include_str!("../../../migrations/0002_models.sql"),
-    include_str!("../../../migrations/0003_clash_checks.sql"),
-    include_str!("../../../migrations/0004_issues.sql"),
-    include_str!("../../../migrations/0005_row_level_security.sql"),
-];
-
 #[tokio::test]
 async fn adapter_isolates_tenants() {
     let Ok(url) = std::env::var("TPT_TEST_DATABASE_URL") else {
@@ -55,6 +47,13 @@ async fn adapter_isolates_tenants() {
     )
     .await
     .unwrap();
+
+    // A new model is pending and hidden until its upload is confirmed.
+    assert!(db.list_models(TENANT_A, PROJECT).await.unwrap().is_empty());
+    assert!(db.mark_model_ready(TENANT_A, MODEL).await.unwrap());
+    // Marking it again does nothing, and another tenant cannot mark it.
+    assert!(!db.mark_model_ready(TENANT_A, MODEL).await.unwrap());
+    assert!(!db.mark_model_ready(TENANT_B, MODEL).await.unwrap());
 
     // Projects are visible only to their own tenant.
     let a_projects = db.list_projects(TENANT_A).await.unwrap();
@@ -91,6 +90,55 @@ async fn adapter_isolates_tenants() {
 
     // An empty tenant id sees nothing (NULLIF guards the cast).
     assert!(db.list_projects("").await.unwrap().is_empty());
+
+    // Issues: created open, patched in place, and invisible across tenants.
+    const ISSUE: &str = "00000000-0000-0000-0000-000000000030";
+    const USER: &str = "00000000-0000-0000-0000-0000000000e1";
+    let created = db
+        .create_issue(TENANT_A, ISSUE, PROJECT, "Column clash", USER, None)
+        .await
+        .unwrap();
+    assert_eq!(created.status, "open");
+    assert_eq!(created.assigned_to, None);
+    assert_eq!(created.created_by, USER);
+
+    let renamed = db
+        .update_issue(
+            TENANT_A,
+            ISSUE,
+            Some("Column clash, level 2"),
+            Some("in_progress"),
+            true,
+            Some(USER),
+        )
+        .await
+        .unwrap()
+        .expect("own issue updates");
+    assert_eq!(renamed.title, "Column clash, level 2");
+    assert_eq!(renamed.status, "in_progress");
+    assert_eq!(renamed.assigned_to.as_deref(), Some(USER));
+
+    // Leaving assign=false keeps the assignee; assign=true with None unassigns.
+    let kept = db
+        .update_issue(TENANT_A, ISSUE, None, Some("resolved"), false, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(kept.assigned_to.as_deref(), Some(USER));
+    let unassigned = db
+        .update_issue(TENANT_A, ISSUE, None, None, true, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unassigned.assigned_to, None);
+
+    assert!(db
+        .update_issue(TENANT_B, ISSUE, None, Some("closed"), false, None)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(db.list_issues(TENANT_B, PROJECT).await.unwrap().is_empty());
+    assert_eq!(db.list_issues(TENANT_A, PROJECT).await.unwrap().len(), 1);
 }
 
 async fn reset_schema(config: &Config) {
@@ -103,8 +151,8 @@ async fn reset_schema(config: &Config) {
         .batch_execute("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;")
         .await
         .expect("reset schema");
-    for sql in MIGRATIONS {
-        client.batch_execute(sql).await.expect("apply migration");
+    for m in tpt_app_bim_persist::migrate::MIGRATIONS {
+        client.batch_execute(m.sql).await.expect("apply migration");
     }
     client
         .batch_execute(&format!(

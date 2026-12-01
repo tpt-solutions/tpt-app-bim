@@ -20,12 +20,21 @@ use tpt_app_bim_auth::{Claims, Validator};
 
 use crate::{
     ifc,
-    payload::{ErrorResponse, ModelResponse, ProjectCreate, ProjectResponse},
+    payload::{
+        issues_to_json, ErrorResponse, IssueCreate, IssueResponse, IssueUpdate, ModelResponse,
+        ProjectCreate, ProjectResponse,
+    },
     store::{
-        BlobError, BlobStore, ModelRecord, ModelRepo, NewModel, ProjectRecord, ProjectRepo,
-        RepoError,
+        BlobError, BlobStore, IssuePatch, IssueRecord, IssueRepo, ModelRecord, ModelRepo, NewIssue,
+        NewModel, ProjectRecord, ProjectRepo, RepoError,
     },
 };
+
+/// Issue statuses from spec §8. Any of them may follow any other.
+pub const ISSUE_STATUSES: &[&str] = &["open", "in_progress", "resolved", "closed"];
+
+/// Longest issue title accepted, in characters.
+pub const MAX_ISSUE_TITLE_CHARS: usize = 200;
 
 /// Default upload cap. Override with [`Services::max_upload_bytes`].
 pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
@@ -43,11 +52,13 @@ pub trait Services: Send + Sync {
     type Blobs: BlobStore;
     type Models: ModelRepo;
     type Projects: ProjectRepo;
+    type Issues: IssueRepo;
 
     fn validator(&self) -> &Validator;
     fn blobs(&self) -> &Self::Blobs;
     fn models(&self) -> &Self::Models;
     fn projects(&self) -> &Self::Projects;
+    fn issues(&self) -> &Self::Issues;
     /// A fresh id as a lowercase UUID string.
     fn new_id(&self) -> String;
     /// Current time, seconds since the Unix epoch.
@@ -65,6 +76,11 @@ impl Services for Unconfigured {
     type Blobs = Unconfigured;
     type Models = Unconfigured;
     type Projects = Unconfigured;
+    type Issues = Unconfigured;
+
+    fn issues(&self) -> &Self::Issues {
+        match *self {}
+    }
 
     fn validator(&self) -> &Validator {
         match *self {}
@@ -96,6 +112,12 @@ impl BlobStore for Unconfigured {
 }
 
 impl ModelRepo for Unconfigured {
+    async fn mark_ready(&self, _t: &str, _id: &str) -> Result<(), RepoError> {
+        match *self {}
+    }
+    async fn discard(&self, _t: &str, _id: &str) -> Result<(), RepoError> {
+        match *self {}
+    }
     async fn insert(&self, _t: &str, _m: &NewModel) -> Result<ModelRecord, RepoError> {
         match *self {}
     }
@@ -103,6 +125,18 @@ impl ModelRepo for Unconfigured {
         match *self {}
     }
     async fn list(&self, _t: &str, _p: &str) -> Result<Vec<ModelRecord>, RepoError> {
+        match *self {}
+    }
+}
+
+impl IssueRepo for Unconfigured {
+    async fn insert(&self, _t: &str, _i: &NewIssue) -> Result<IssueRecord, RepoError> {
+        match *self {}
+    }
+    async fn list(&self, _t: &str, _p: &str) -> Result<Vec<IssueRecord>, RepoError> {
+        match *self {}
+    }
+    async fn update(&self, _t: &str, _id: &str, _p: &IssuePatch) -> Result<IssueRecord, RepoError> {
         match *self {}
     }
 }
@@ -195,6 +229,33 @@ where
             };
             get_one(svc, &tenant, mid).await
         }
+        (&Method::POST, ["api", "v1", "projects", pid, "issues"]) => {
+            if !is_uuid(pid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(caller) = authenticate_caller(svc, req.headers()) else {
+                return unauthorized();
+            };
+            create_issue(svc, &caller, pid, req.into_body()).await
+        }
+        (&Method::GET, ["api", "v1", "projects", pid, "issues"]) => {
+            if !is_uuid(pid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(caller) = authenticate_caller(svc, req.headers()) else {
+                return unauthorized();
+            };
+            list_issues(svc, &caller.tenant, pid).await
+        }
+        (&Method::PATCH, ["api", "v1", "projects", pid, "issues", iid]) => {
+            if !is_uuid(pid) || !is_uuid(iid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(caller) = authenticate_caller(svc, req.headers()) else {
+                return unauthorized();
+            };
+            update_issue(svc, &caller.tenant, iid, req.into_body()).await
+        }
         _ => error(StatusCode::NOT_FOUND, "not_found"),
     }
 }
@@ -204,18 +265,34 @@ fn is_model_or_project_route(segments: &[&str]) -> bool {
     matches!(segments, ["api", "v1", "projects", ..])
 }
 
-/// Check the bearer token. Returns the tenant id, or `None` for any failure.
+/// The verified caller: the tenant for row-level security and the user (token `sub`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Caller {
+    pub tenant: String,
+    pub user: String,
+}
+
+/// Check the bearer token. Returns the caller, or `None` for any failure.
 /// Failures are not distinguished to the client, so it cannot probe tokens.
-fn authenticate<S: Services>(svc: &S, headers: &HeaderMap) -> Option<String> {
+/// Both `tenant_id` and `sub` must be UUIDs: the database stores them as uuid columns.
+pub(crate) fn authenticate_caller<S: Services>(svc: &S, headers: &HeaderMap) -> Option<Caller> {
     let value = headers.get(header::AUTHORIZATION)?.to_str().ok()?;
     let token = value
         .strip_prefix("Bearer ")
         .or_else(|| value.strip_prefix("bearer "))?;
     let claims: Claims = svc.validator().verify(token, svc.now_unix()).ok()?;
-    if !is_uuid(&claims.tenant_id) {
+    if !is_uuid(&claims.tenant_id) || !is_uuid(&claims.sub) {
         return None;
     }
-    Some(claims.tenant_id)
+    Some(Caller {
+        tenant: claims.tenant_id,
+        user: claims.sub,
+    })
+}
+
+/// Tenant only, for routes that do not need the user.
+fn authenticate<S: Services>(svc: &S, headers: &HeaderMap) -> Option<String> {
+    authenticate_caller(svc, headers).map(|c| c.tenant)
 }
 
 fn unauthorized() -> Response<Full<Bytes>> {
@@ -321,12 +398,10 @@ where
     }
     let object_key = format!("projects/{project_id}/models/{model_id}.ifc");
 
-    if svc.blobs().put(&object_key, bytes).await.is_err() {
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
-    }
-
+    // Order matters. The row goes in first, as pending, so a crash after the upload
+    // leaves a row the sweeper can find. The blob goes next. The row is marked ready last.
     let new = NewModel {
-        id: model_id,
+        id: model_id.clone(),
         project_id: project_id.to_string(),
         name: if summary.project_name.is_empty() {
             "untitled".to_string()
@@ -335,15 +410,25 @@ where
         },
         object_key: object_key.clone(),
     };
+    let record = match svc.models().insert(tenant, &new).await {
+        Ok(record) => record,
+        // Nothing has been uploaded yet, so there is nothing to clean up.
+        Err(e) => return repo_error(e),
+    };
 
-    match svc.models().insert(tenant, &new).await {
-        Ok(record) => json(StatusCode::CREATED, model_response(record).to_json()),
+    if svc.blobs().put(&object_key, bytes).await.is_err() {
+        // The upload failed, so drop the pending row now rather than wait for the sweep.
+        if let Err(e) = svc.models().discard(tenant, &model_id).await {
+            eprintln!("pending model {model_id} left for the sweep: discard failed: {e:?}");
+        }
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    }
+
+    match svc.models().mark_ready(tenant, &model_id).await {
+        Ok(()) => json(StatusCode::CREATED, model_response(record).to_json()),
         Err(e) => {
-            // Roll back the blob so a refused or failed insert leaves no orphan.
-            // If the delete also fails, the blob is orphaned; log its key for the sweep (todo.md).
-            if let Err(BlobError(msg)) = svc.blobs().delete(&object_key).await {
-                eprintln!("orphaned blob {object_key}: delete failed: {msg}");
-            }
+            // The blob exists but the row is still pending. The sweep removes both after the grace period.
+            eprintln!("model {model_id} left pending after upload: mark_ready failed: {e:?}");
             repo_error(e)
         }
     }
@@ -426,6 +511,151 @@ fn error_with(status: StatusCode, code: &str, detail: &str) -> Response<Full<Byt
     })
     .expect("flat object encodes");
     json(status, body)
+}
+
+async fn create_issue<S, B>(
+    svc: &S,
+    caller: &Caller,
+    project_id: &str,
+    body: B,
+) -> Response<Full<Bytes>>
+where
+    S: Services,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let bytes = match read_body(body, MAX_JSON_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    let input = match IssueCreate::from_json(&bytes) {
+        Ok(i) => i,
+        Err(e) => return error_with(StatusCode::BAD_REQUEST, "invalid_body", &e.to_string()),
+    };
+    let title = input.title.trim();
+    if title.is_empty() || title.chars().count() > MAX_ISSUE_TITLE_CHARS {
+        return error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_title",
+            "title must be 1 to 200 characters",
+        );
+    }
+    if let Some(assignee) = &input.assigned_to {
+        if !is_uuid(assignee) {
+            return error_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_assignee",
+                "assigned_to must be a UUID",
+            );
+        }
+    }
+
+    let new = NewIssue {
+        id: svc.new_id(),
+        project_id: project_id.to_string(),
+        title: title.to_string(),
+        created_by: caller.user.clone(),
+        assigned_to: input.assigned_to,
+    };
+    if !is_uuid(&new.id) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    }
+    match svc.issues().insert(&caller.tenant, &new).await {
+        Ok(record) => json(StatusCode::CREATED, issue_response(record).to_json()),
+        Err(e) => repo_error(e),
+    }
+}
+
+async fn list_issues<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+) -> Response<Full<Bytes>> {
+    match svc.issues().list(tenant, project_id).await {
+        Ok(records) => {
+            let items: Vec<IssueResponse> = records.into_iter().map(issue_response).collect();
+            json(StatusCode::OK, issues_to_json(&items))
+        }
+        Err(e) => repo_error(e),
+    }
+}
+
+async fn update_issue<S, B>(svc: &S, tenant: &str, issue_id: &str, body: B) -> Response<Full<Bytes>>
+where
+    S: Services,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let bytes = match read_body(body, MAX_JSON_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    let input = match IssueUpdate::from_json(&bytes) {
+        Ok(i) => i,
+        Err(e) => return error_with(StatusCode::BAD_REQUEST, "invalid_body", &e.to_string()),
+    };
+    if input.title.is_none() && input.status.is_none() && input.assigned_to.is_none() {
+        return error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "empty_patch",
+            "send at least one of title, status or assigned_to",
+        );
+    }
+    let title = match input.title {
+        None => None,
+        Some(t) => {
+            let t = t.trim().to_string();
+            if t.is_empty() || t.chars().count() > MAX_ISSUE_TITLE_CHARS {
+                return error_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_title",
+                    "title must be 1 to 200 characters",
+                );
+            }
+            Some(t)
+        }
+    };
+    if let Some(status) = &input.status {
+        if !ISSUE_STATUSES.contains(&status.as_str()) {
+            return error_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_status",
+                "status must be open, in_progress, resolved or closed",
+            );
+        }
+    }
+    if let Some(Some(assignee)) = &input.assigned_to {
+        if !is_uuid(assignee) {
+            return error_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_assignee",
+                "assigned_to must be a UUID or null",
+            );
+        }
+    }
+
+    let patch = IssuePatch {
+        title,
+        status: input.status,
+        assigned_to: input.assigned_to,
+    };
+    match svc.issues().update(tenant, issue_id, &patch).await {
+        Ok(record) => json(StatusCode::OK, issue_response(record).to_json()),
+        Err(e) => repo_error(e),
+    }
+}
+
+fn issue_response(r: IssueRecord) -> IssueResponse {
+    IssueResponse {
+        id: r.id,
+        project_id: r.project_id,
+        title: r.title,
+        status: r.status,
+        assigned_to: r.assigned_to,
+        created_by: r.created_by,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
 }
 
 /// Canonical UUID text: 8-4-4-4-12 hex digits.

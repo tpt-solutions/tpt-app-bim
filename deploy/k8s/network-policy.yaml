@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Only pods labelled tpt-app-bim/db-client=true may reach Postgres, and only from the
+# application namespace. The labels are set on the server Deployment, the migration Job
+# and the sweep CronJob (tpt-app-bim.yaml).
+#
+# Assumptions: the application runs in namespace `tpt-app` and Postgres runs in
+# namespace `data`. Adjust both selectors if your layout differs. Not yet applied to a cluster.
+# NetworkPolicy needs a CNI that enforces it.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: postgres-allow-tpt-app
+  namespace: data
+spec:
+  podSelector:
+    matchLabels:
+      app: postgres
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: tpt-app
+          podSelector:
+            matchLabels:
+              tpt-app-bim/db-client: "true"
+      ports:
+        - protocol: TCP
+          port: 5432
