@@ -1,0 +1,35 @@
+# Rust
+target/
+**/*.rs.bk
+Cargo.lock.bak
+
+# WASM build output
+pkg/
+crates/tpt-app-bim-wasm/pkg/
+
+# Node / frontend
+node_modules/
+apps/tpt-app-bim-web/dist/
+apps/tpt-app-bim-web/.vite/
+*.local
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+credentials.json
+
+# Editors and OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
+
+# Claude Code local settings
+.claude/settings.local.json
+
+# Logs
+*.log

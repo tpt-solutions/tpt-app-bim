@@ -1,0 +1,300 @@
+Design Specification: tpt-app-bim
+Project: tpt-app-bim
+Status: Draft v2
+License: MIT OR Apache-2.0 (output)
+Maintainer: TPT Solutions
+0. Hard Constraint
+No Apache-2.0-only dependencies allowed anywhere in the transitive tree.
+Dual-licensed MIT OR Apache-2.0 crates are acceptable (the user chooses MIT at consumption time). Apache-2.0 as the sole license is banned. MPL, GPL, LGPL are banned. Enforced by cargo deny check licenses on every CI run.
+This is the same policy already proven green in tpt-construction.
+1. Purpose
+tpt-app-bim is the application shell for BIM operations. It aggregates domain logic from tpt-construction crates and exposes it via HTTP/WebSocket APIs and a TypeScript/WASM frontend.
+This app contains zero domain logic. All geometric, spatial, and format-specific logic lives in tpt-construction (tpt-c-model, tpt-c-geometry, tpt-c-ifc, tpt-c-gltf, tpt-c-bcf).
+2. Scope
+In Scope (App Layer)
+HTTP API for IFC upload, model retrieval, clash-detection jobs
+WebSocket API for real-time BCF collaboration
+3D viewer (WebGL/WebGPU) consuming glTF exports
+WASM bindings for client-side IFC parsing and clash preview
+Persistence: project metadata, model references, BCF issues
+Auth, tenancy, project-scoped authorization
+Packaging, deploy, migrations
+Out of Scope (Engine Layer — lives in tpt-construction)
+IFC parsing → tpt-c-ifc
+Spatial graph / clash detection → tpt-c-geometry
+Neutral model → tpt-c-model
+BCF format handling → tpt-c-bcf
+glTF export → tpt-c-gltf
+Quantities → tpt-c-quantities (in tpt-app-bim-qto's domain)
+3. Workspace Layout
+tpt-app-bim/
+├── Cargo.toml
+├── deny.toml                         # License/ban policy
+├── crates/
+│   ├── tpt-app-bim-api/              # axum HTTP gateway
+│   ├── tpt-app-bim-sync/             # WebSocket server (tokio-tungstenite)
+│   ├── tpt-app-bim-persist/          # tokio-postgres / rusqlite adapters
+│   ├── tpt-app-bim-auth/             # JWT validation (jsonwebtoken)
+│   └── tpt-app-bim-wasm/             # WASM bindings for frontend
+├── apps/
+│   ├── tpt-app-bim-server/           # Binary: unified backend
+│   └── tpt-app-bim-web/              # TypeScript frontend (Vite + WASM)
+└── docs/
+    ├── adr/
+    └── api/
+
+4. Technology Stack (License-Verified)
+Layer
+Crate
+License
+Notes
+HTTP
+axum
+MIT
+Built on hyper/tokio; no Apache-only transitive deps
+Async runtime
+tokio
+MIT
+MIT-only. Enable only rt, net, sync, macros
+WebSocket
+tokio-tungstenite
+MIT
+MIT-only. Async-native
+Serialization
+nanojson
+MIT
+Zero-dep, no proc-macros. Avoids serde compile-time cost
+DB (server)
+tokio-postgres
+MIT OR Apache-2.0
+Consumer picks MIT. No TLS feature by default → no webpki-roots (MPL)
+DB (edge)
+rusqlite
+MIT
+MIT-only. For offline-first field devices
+Pooling
+deadpool
+MIT OR Apache-2.0
+Consumer picks MIT
+Auth
+jsonwebtoken
+MIT
+MIT-only. Avoids ring's OpenSSL/BoringSSL transitive risk
+WASM glue
+wasm-bindgen
+MIT OR Apache-2.0
+Consumer picks MIT
+Frontend
+Vite + SolidJS or vanilla TS
+MIT
+—
+Explicitly Banned (and why)
+sqlx — pulls webpki-roots (MPL-2.0) via rustls, or openssl (Apache-2.0-only) via native-tls
+ring — BoringSSL/OpenSSL transitive chain includes Apache-2.0-only components
+serde / serde_json — user preference: compile-time cost too high for this app. nanojson replaces it
+axum with tokio-rustls default features — would pull webpki-roots (MPL). Disable default TLS features on hyper/reqwest if used
+Any crate with native-tls feature enabled — pulls openssl (Apache-2.0-only)
+5. deny.toml Configuration
+[advisories]
+db-path = "~/.cargo/advisory-db"
+vulnerability = "deny"
+unmaintained = "warn"
+
+[licenses]
+allow = [
+    "MIT",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CC0-1.0",
+]
+# Apache-2.0 is NOT in allow-list. Dual-licensed "MIT OR Apache-2.0" crates
+# resolve to MIT at consumption and pass this check.
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+deny = [
+    { name = "openssl", reason = "Apache-2.0-only" },
+    { name = "openssl-sys", reason = "Apache-2.0-only" },
+    { name = "webpki-roots", reason = "MPL-2.0" },
+    { name = "ring", reason = "transitive Apache-2.0-only via BoringSSL" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+
+CI runs cargo deny check on every push. Any violation fails the build.
+6. Dependency Graph
+
+tpt-app-bim-server (binary)
+  ├── tpt-app-bim-api
+  │     ├── tpt-app-bim-auth
+  │     ├── axum, tokio, nanojson
+  │     └── tpt-c-ifc, tpt-c-geometry, tpt-c-model, tpt-c-bcf, tpt-c-gltf
+  ├── tpt-app-bim-sync
+  │     ├── tpt-app-bim-auth
+  │     ├── tokio-tungstenite
+  │     └── tpt-c-bcf, tpt-c-events
+  ├── tpt-app-bim-persist
+  │     ├── tokio-postgres (no TLS feature)
+  │     └── rusqlite
+  └── tpt-app-bim-auth
+        └── jsonwebtoken
+
+tpt-app-bim-wasm (wasm32-unknown-unknown)
+  ├── wasm-bindgen
+  └── tpt-c-ifc, tpt-c-geometry, tpt-c-gltf
+
+No cycles. No sideways deps between app crates. All domain logic flows down into tpt-construction.
+7. API Design
+HTTP (axum)
+
+POST   /api/v1/projects/:pid/models              # Upload IFC
+GET    /api/v1/projects/:pid/models              # List models
+GET    /api/v1/projects/:pid/models/:mid         # Model metadata
+DELETE /api/v1/projects/:pid/models/:mid         # Delete model
+GET    /api/v1/projects/:pid/models/:mid/gltf    # Export glTF
+
+POST   /api/v1/projects/:pid/clash-checks        # Start job
+GET    /api/v1/projects/:pid/clash-checks        # List jobs
+GET    /api/v1/projects/:pid/clash-checks/:jid   # Status + results
+
+POST   /api/v1/projects/:pid/issues              # Create BCF issue
+GET    /api/v1/projects/:pid/issues              # List issues
+PATCH  /api/v1/projects/:pid/issues/:iid         # Update issue
+POST   /api/v1/projects/:pid/issues/import       # Import BCF
+GET    /api/v1/projects/:pid/issues/export       # Export BCF
+
+
+WebSocket
+
+ws://host/api/v1/projects/:pid/sync
+  - BCF issue updates
+  - Model change notifications
+  - Presence
+
+Payload Format
+All payloads use nanojson. No serde. No proc-macros. Example:
+use nanojson::{Serialize, Deserialize};
+
+#[derive(Serialize, Deserialize)]
+pub struct ModelResponse {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub created_at: String,
+}
+
+8. Persistence
+PostgreSQL (server)
+
+CREATE TABLE projects (
+    id UUID PRIMARY KEY,
+    name TEXT NOT NULL,
+    tenant_id UUID NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE models (
+    id UUID PRIMARY KEY,
+    project_id UUID NOT NULL REFERENCES projects(id),
+    name TEXT NOT NULL,
+    object_key TEXT NOT NULL,            -- S3-compatible object store
+    neutral_model_key TEXT,              -- serialized tpt-c-model JSON
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE clash_checks (
+    id UUID PRIMARY KEY,
+    project_id UUID NOT NULL REFERENCES projects(id),
+    status TEXT NOT NULL,                -- pending | running | completed | failed
+    result_key TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    completed_at TIMESTAMPTZ
+);
+
+CREATE TABLE issues (
+    id UUID PRIMARY KEY,
+    project_id UUID NOT NULL REFERENCES projects(id),
+    title TEXT NOT NULL,
+    status TEXT NOT NULL,                -- open | in_progress | resolved | closed
+    assigned_to UUID,
+    created_by UUID NOT NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+SQLite (edge)
+Same schema, local to field device. Sync via CRDT deltas from tpt-c-sync when online.
+File Storage
+IFC files and glTF exports live in S3-compatible object storage (MinIO self-hosted or AWS S3). Never local disk on the API server.
+9. Frontend
+Framework: SolidJS (MIT) or vanilla TS with custom reactive primitives
+Build: Vite (MIT)
+3D viewer: custom WebGL/WebGPU renderer consuming glTF from tpt-c-gltf
+WASM: tpt-app-bim-wasm compiled to wasm32-unknown-unknown, served with application/wasm MIME type
+Features: drag-and-drop IFC upload, orbit/pan/zoom, element selection, section planes, clash visualization, BCF issue creation from viewpoints, real-time collaboration.
+10. Deployment
+Backend: Docker image, stateless, horizontally scalable. Kubernetes Deployment + Service + ConfigMap + Secret.
+Frontend: static assets on S3 + CloudFront (or Nginx).
+Database: managed PostgreSQL (RDS, Supabase, or self-hosted).
+Object storage: S3-compatible.
+11. CI Pipeline
+name: CI
+on: [push, pull_request]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo fmt --all --check
+      - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace --all-features
+      - run: cargo doc --workspace --no-deps
+      - run: cargo deny check
+      - run: ./scripts/check-spdx-headers.sh
+      - run: ./scripts/check-workspace-members.sh
+
+All six gates must pass. cargo deny check is the license gate.
+12. Milestones
+Phase
+Weeks
+Deliverable
+1. Foundation
+1–4
+Workspace scaffolded, tpt-app-bim-api serves IFC upload + list, Postgres schema live, JWT auth, CI green with cargo deny
+2. 3D Viewer
+5–8
+TypeScript shell, WASM bindings, WebGL viewer, element selection
+3. Clash + BCF
+9–12
+Clash job queue, BCF issue UI, WebSocket sync, e2e clash→issue→resolve test
+4. Hardening
+13–16
+Perf (large models), security audit, docs, beta release
+13. Verification Checklist (Pre-Commit)
+Before any crate enters the workspace:
+cargo deny check licenses — green
+cargo deny check bans — green
+cargo tree | grep -i openssl — empty
+cargo tree | grep -i webpki-roots — empty
+cargo tree | grep -i ring — empty
+Every new dep has its license manually verified on crates.io
+14. Open Questions
+Background workers: separate process for clash detection, or in-process thread pool? (Recommendation: separate workers via tpt-swarm for scalability.)
+Multi-tenancy: row-level security in Postgres, not separate databases.
+WASM bundle size: feature-gate tpt-c-* crates; only include what the client needs.
+15. Next Steps
+Create tpt-app-bim repo with the layout above.
+Commit deny.toml and the CI workflow before any Rust code.
+Scaffold tpt-app-bim-api with a /health endpoint.
+Run cargo deny check — must be green on an empty workspace.
+Add IFC upload endpoint wired to tpt-c-ifc.
+First integration test: upload → parse → store neutral model → retrieve via API.
+
