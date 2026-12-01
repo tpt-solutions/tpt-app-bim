@@ -176,10 +176,10 @@ Deliverable: TypeScript shell, WASM bindings, WebGL viewer, element selection.
 ### 2.3 glTF and viewer
 - [x] `GET /api/v1/projects/{pid}/models/{mid}/gltf`: IFC parsed on each request with tpt-c-ifc (`element_meshes`), written with tpt-c-gltf (`export_meshes`). Tenant-scoped. Tested with the engine's extruded-geometry sample
 - [ ] Cache the glTF (or the parsed meshes) instead of re-parsing on each request. Re-parsing blocks the server's single-threaded runtime for large files. Move this to a worker or cache (Phase 4)
-- [ ] Custom WebGL2 renderer consuming glTF
-- [ ] Orbit / pan / zoom camera
-- [ ] Element selection (picking)
-- [ ] Section planes
+- [x] Custom WebGL2 renderer consuming glTF (`apps/tpt-app-bim-web/src/viewer.js`, with `gltf.js` and `math.js`). Checked in headless Chrome against the real server: the model renders with per-category colour and lighting
+- [x] Orbit (drag), pan (right-drag or shift-drag), zoom (wheel)
+- [x] Element selection: colour-ID picking into an offscreen target. Checked: clicking a wall reports its name and category, and highlights it
+- [x] Section plane: a horizontal height cut (keeps z at or below the slider value). Checked in headless Chrome. Arbitrary planes are not built
 
 ### 2.4 Client-side parsing
 - [ ] Client-side IFC parse via WASM (preview path)

@@ -64,6 +64,10 @@ export const api = {
   /** @param {string} token @param {string} projectId */
   listModels: (token, projectId) => call(`/api/v1/projects/${projectId}/models`, { token }),
 
+  /** glTF JSON for one model. @param {string} token @param {string} projectId @param {string} modelId */
+  modelGltf: (token, projectId, modelId) =>
+    call(`/api/v1/projects/${projectId}/models/${modelId}/gltf`, { token }),
+
   /** @param {string} token @param {string} projectId @param {Blob} file */
   uploadModel: (token, projectId, file) =>
     call(`/api/v1/projects/${projectId}/models`, {

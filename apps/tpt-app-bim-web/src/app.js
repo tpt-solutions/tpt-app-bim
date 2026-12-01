@@ -7,6 +7,7 @@ import { createSignal, Show } from "solid-js";
 import h from "solid-js/h";
 import { api, ApiError } from "./api.js";
 import { previewIfc } from "./wasm.js";
+import { ViewPanel } from "./viewpanel.js";
 
 /** @param {unknown} e */
 function describe(e) {
@@ -28,6 +29,8 @@ export function App() {
   const [busy, setBusy] = createSignal(false);
   const [message, setMessage] = createSignal("");
   const [error, setError] = createSignal("");
+  /** The model shown in the 3D panel, or null. */
+  const [viewing, setViewing] = createSignal(/** @type {any | null} */ (null));
 
   /** @param {() => Promise<void>} action */
   async function run(action) {
@@ -63,6 +66,7 @@ export function App() {
   const openProject = (project) =>
     run(async () => {
       setSelected(project);
+      setViewing(null);
       setPendingFile(null);
       setPreview(null);
       setModels(await api.listModels(token(), project.id));
@@ -237,7 +241,13 @@ export function App() {
         h("h2", null, "Stored models"),
         h("ul", null, () =>
           models().map((m) =>
-            h("li", null, m.name, h("span", { class: "muted" }, ` · ${m.created_at}`)),
+            h(
+              "li",
+              null,
+              m.name,
+              h("span", { class: "muted" }, ` · ${m.created_at} `),
+              h("button", { class: "plain", onClick: () => setViewing(m) }, "View 3D"),
+            ),
           ),
         ),
         h(
@@ -245,6 +255,7 @@ export function App() {
           { when: () => models().length === 0 },
           h("p", { class: "muted" }, "No models yet."),
         ),
+        h(ViewPanel, { token: () => token(), model: () => viewing() }),
       ),
     ),
 
