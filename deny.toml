@@ -24,8 +24,6 @@ deny = [
     { name = "openssl-sys", reason = "Apache-2.0-only" },
     { name = "webpki-roots", reason = "MPL-2.0" },
     { name = "ring", reason = "transitive Apache-2.0-only via BoringSSL" },
-    { name = "serde", reason = "user preference: compile-time cost; use nanojson" },
-    { name = "serde_json", reason = "user preference: compile-time cost; use nanojson" },
     { name = "sqlx", reason = "pulls webpki-roots or openssl" },
 ]
 

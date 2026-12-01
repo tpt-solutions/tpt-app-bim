@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "tpt-app-bim-persist"
-description = "tpt-app-bim persist crate (scaffold; implemented in a later phase)"
+description = "Persistence adapters for tpt-app-bim (object storage signing, Postgres, SQLite)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,3 +10,11 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+hmac.workspace = true
+sha2.workspace = true
+bytes.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+tokio.workspace = true

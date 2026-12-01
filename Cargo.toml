@@ -25,10 +25,13 @@ publish = false
 tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "macros"] }
 # HTTP on hyper directly. axum is excluded: axum 0.8 unconditionally depends on
 # sync_wrapper, which is Apache-2.0-only and fails the hard license constraint.
-hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper = { version = "1", default-features = false, features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 http = "1"
 http-body-util = "0.1"
 bytes = "1"
+# Object-storage request signing (SigV4). MIT OR Apache-2.0.
+hmac = "0.12"
+sha2 = "0.10"
 
 tpt-app-bim-api = { path = "crates/tpt-app-bim-api", version = "0.1.0" }

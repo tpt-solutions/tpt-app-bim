@@ -91,22 +91,28 @@ Deliverable: workspace scaffolded, `tpt-app-bim-api` serves IFC upload + list, P
 
 ### 1.1 Persistence
 - [ ] [?] Choose Postgres host (RDS / Supabase / self-hosted)
-- [ ] Migration tooling (plain SQL migrations, no sqlx)
-- [ ] Migration 001: `projects` table (spec §8)
-- [ ] Migration 002: `models` table (spec §8)
-- [ ] Migration 003: `clash_checks` table (spec §8)
-- [ ] Migration 004: `issues` table (spec §8)
-- [ ] Row-level security policies for tenant isolation (spec §14)
+- [x] Migration tooling: plain SQL in `migrations/`, applied by `scripts/check-migrations.sh` (no sqlx; no runner yet)
+- [x] Migration 0001: `projects` table (spec §8)
+- [x] Migration 0002: `models` table (spec §8)
+- [x] Migration 0003: `clash_checks` table (spec §8), status CHECK constraint
+- [x] Migration 0004: `issues` table (spec §8), status CHECK constraint
+- [x] Row-level security for tenant isolation (migration 0005, spec §14); tenant set via `app.tenant_id`
+- [x] SQL checks in `tests/sql/rls.sql`: unset tenant sees nothing, cross-tenant read and write blocked, status CHECKs enforced. Run as a non-superuser role; passes on Postgres 18.1
+- [ ] Application must connect as a non-superuser, non-BYPASSRLS role (document in ADR, enforce in deploy config)
 - [ ] `tpt-app-bim-persist` crate: `tokio-postgres` adapter, no TLS feature
 - [ ] `deadpool` pooling for Postgres
-- [ ] Persistence integration tests against a real Postgres
+- [ ] Persistence integration tests from Rust (SQL checks already run; Rust adapter tests pending the adapter)
 - [ ] `rusqlite` adapter stub (edge schema mirrors Postgres; full impl in later phase)
 
 ### 1.2 Object storage
-- [ ] Thin SigV4 client (`tpt-app-bim-persist` or dedicated module)
-- [ ] Support MinIO endpoint and AWS S3 endpoint via config
-- [ ] Upload, get, delete object operations
-- [ ] Integration test against MinIO
+- [x] SigV4 request signing in `tpt-app-bim-persist::sigv4` (pure, no clock; deps `hmac` 0.12 and `sha2` 0.10, both MIT OR Apache-2.0)
+- [x] Signer verified against the AWS documented "GET Object" signature; secrets redacted in `Debug`
+- [x] `ObjectStore` HTTP client on hyper (`tpt-app-bim-persist::object_store`): path-style `/bucket/key`, signed, body-hashed
+- [x] Endpoint set by config (`http://host[:port]`); `https://` rejected because TLS terminates at ingress (ADR-0002). AWS S3 endpoints need TLS, so they stay blocked until ingress routing is in place
+- [x] Put, get, delete; 404 maps to `NotFound`; other statuses map to `Status`
+- [x] Loopback integration test against an in-memory fake that verifies signature and payload hash (4 tests)
+- [ ] Integration test against a real MinIO (needs a MinIO instance; not available locally yet)
+- [ ] Key encoding and listing (list not yet needed)
 
 ### 1.3 Auth
 - [ ] [?] Choose token issuer (Supabase Auth / own / external IdP)
