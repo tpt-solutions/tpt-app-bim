@@ -732,6 +732,34 @@ impl IssueRepo for FakeRepo {
             .collect())
     }
 
+    async fn insert_many(
+        &self,
+        tenant: &str,
+        batch: &[NewIssue],
+    ) -> Result<Vec<IssueRecord>, RepoError> {
+        // All or nothing, like the transaction in the adapter: check everything before storing anything.
+        let mut guids = HashSet::new();
+        for i in batch {
+            if !self.owns(tenant, &i.project_id) {
+                return Err(RepoError::NotVisible);
+            }
+            if let Some(g) = &i.bcf_guid {
+                let stored =
+                    self.issues.lock().unwrap().iter().any(|(_, r)| {
+                        r.project_id == i.project_id && r.bcf_guid.as_deref() == Some(g)
+                    });
+                if stored || !guids.insert((i.project_id.clone(), g.clone())) {
+                    return Err(RepoError::Conflict);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for i in batch {
+            out.push(IssueRepo::insert(self, tenant, i).await?);
+        }
+        Ok(out)
+    }
+
     async fn get(&self, tenant: &str, issue_id: &str) -> Result<Option<IssueRecord>, RepoError> {
         Ok(self
             .issues
@@ -1136,4 +1164,112 @@ async fn bcf_export_of_unknown_issue_is_404() {
     )
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+async fn send_raw(
+    svc: &Fake,
+    method: Method,
+    uri: &str,
+    auth: Option<String>,
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> (StatusCode, Vec<u8>) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(a) = auth {
+        builder = builder.header(header::AUTHORIZATION, a);
+    }
+    if let Some(ct) = content_type {
+        builder = builder.header(header::CONTENT_TYPE, ct);
+    }
+    let req = builder.body(Full::new(Bytes::from(body))).unwrap();
+    let res = handle(Some(svc), req).await;
+    let status = res.status();
+    (
+        status,
+        res.into_body().collect().await.unwrap().to_bytes().to_vec(),
+    )
+}
+
+#[tokio::test]
+async fn bcf_container_reimport_is_all_or_nothing() {
+    let svc = Fake::new();
+    let uri = import_uri(PROJECT_A);
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_A)),
+        BCF_SAMPLE.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+
+    let (status, container) = send_raw(
+        &svc,
+        Method::GET,
+        &format!("/api/v1/projects/{PROJECT_A}/issues/export"),
+        Some(token(TENANT_A)),
+        None,
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(container.starts_with(b"PK"), "not a zip container");
+
+    // Importing the same topics again clashes on the stored guid, so nothing new may be stored.
+    let (status, body) = send_raw(
+        &svc,
+        Method::POST,
+        &uri,
+        Some(token(TENANT_A)),
+        Some("application/zip"),
+        container,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::CONFLICT,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert_eq!(
+        svc.models.issues.lock().unwrap().len(),
+        1,
+        "a refused import stored something"
+    );
+}
+
+#[tokio::test]
+async fn bcf_container_with_unsupported_status_stores_nothing() {
+    let svc = Fake::new();
+    let record = IssueRecord {
+        id: "00000000-0000-4000-8000-0000000000f1".into(),
+        project_id: PROJECT_A.into(),
+        title: "Imported elsewhere".into(),
+        status: "on_hold".into(),
+        assigned_to: None,
+        created_by: USER_A.into(),
+        created_at: "2026-01-01T00:00:00Z".into(),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+        description: None,
+        bcf_guid: Some("topic-x".into()),
+    };
+    let container = tpt_app_bim_api::bcf::export_container(&[record]).unwrap();
+    let (status, body) = send_raw(
+        &svc,
+        Method::POST,
+        &import_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        Some("application/zip"),
+        container,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "{}",
+        String::from_utf8_lossy(&body)
+    );
+    assert!(String::from_utf8_lossy(&body).contains("invalid_status"));
+    assert!(svc.models.issues.lock().unwrap().is_empty());
 }

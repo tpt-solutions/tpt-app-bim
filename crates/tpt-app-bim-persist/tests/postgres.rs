@@ -171,6 +171,46 @@ async fn adapter_isolates_tenants() {
         .is_none());
     assert!(db.list_issues(TENANT_B, PROJECT).await.unwrap().is_empty());
     assert_eq!(db.list_issues(TENANT_A, PROJECT).await.unwrap().len(), 1);
+
+    // A batch is all or nothing: the second row clashes on the guid already stored, so the first is rolled back too.
+    let batch = |id: &'static str, guid: &'static str| NewIssueRow {
+        id,
+        project_id: PROJECT,
+        title: "Batch row",
+        status: "open",
+        created_by: USER,
+        assigned_to: None,
+        description: None,
+        bcf_guid: Some(guid),
+    };
+    let refused = db
+        .create_issues(
+            TENANT_A,
+            &[
+                batch("00000000-0000-0000-0000-000000000041", "batch-1"),
+                batch("00000000-0000-0000-0000-000000000042", "topic-1"),
+            ],
+        )
+        .await;
+    assert!(matches!(refused, Err(DbError::Conflict)), "{refused:?}");
+    assert_eq!(
+        db.list_issues(TENANT_A, PROJECT).await.unwrap().len(),
+        1,
+        "partial batch was stored"
+    );
+
+    let stored = db
+        .create_issues(
+            TENANT_A,
+            &[
+                batch("00000000-0000-0000-0000-000000000043", "batch-2"),
+                batch("00000000-0000-0000-0000-000000000044", "batch-3"),
+            ],
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored.len(), 2);
+    assert_eq!(db.list_issues(TENANT_A, PROJECT).await.unwrap().len(), 3);
 }
 
 async fn reset_schema(config: &Config) {

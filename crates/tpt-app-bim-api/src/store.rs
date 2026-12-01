@@ -157,6 +157,13 @@ pub trait IssueRepo: Send + Sync {
         tenant: &str,
         issue: &NewIssue,
     ) -> impl Future<Output = Result<IssueRecord, RepoError>> + Send;
+    /// Insert several issues in one transaction. Either all are stored or none are. A `bcf_guid`
+    /// clash with an existing issue, or within the batch, fails the whole batch with `Conflict`.
+    fn insert_many(
+        &self,
+        tenant: &str,
+        issues: &[NewIssue],
+    ) -> impl Future<Output = Result<Vec<IssueRecord>, RepoError>> + Send;
     fn list(
         &self,
         tenant: &str,

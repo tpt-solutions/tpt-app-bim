@@ -139,6 +139,9 @@ impl IssueRepo for Unconfigured {
     async fn get(&self, _t: &str, _id: &str) -> Result<Option<IssueRecord>, RepoError> {
         match *self {}
     }
+    async fn insert_many(&self, _t: &str, _i: &[NewIssue]) -> Result<Vec<IssueRecord>, RepoError> {
+        match *self {}
+    }
     async fn update(&self, _t: &str, _id: &str, _p: &IssuePatch) -> Result<IssueRecord, RepoError> {
         match *self {}
     }
@@ -266,7 +269,8 @@ where
             let Some(caller) = authenticate_caller(svc, req.headers()) else {
                 return unauthorized();
             };
-            import_issue(svc, &caller, pid, req.into_body()).await
+            let container = wants_container(req.headers());
+            import_issue(svc, &caller, pid, container, req.into_body()).await
         }
         (&Method::GET, ["api", "v1", "projects", pid, "issues", iid, "bcf"]) => {
             if !is_uuid(pid) || !is_uuid(iid) {
@@ -276,6 +280,15 @@ where
                 return unauthorized();
             };
             export_issue(svc, &caller.tenant, iid).await
+        }
+        (&Method::GET, ["api", "v1", "projects", pid, "issues", "export"]) => {
+            if !is_uuid(pid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            export_container(svc, &tenant, pid).await
         }
         _ => error(StatusCode::NOT_FOUND, "not_found"),
     }
@@ -687,10 +700,19 @@ fn issue_response(r: IssueRecord) -> IssueResponse {
 /// Longest BCF markup accepted. One topic is far smaller than this.
 pub const MAX_BCF_BYTES: usize = 1024 * 1024;
 
+/// The import body is a `.bcfzip` container when its Content-Type says zip, and one markup document otherwise.
+fn wants_container(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.to_ascii_lowercase().contains("zip"))
+}
+
 async fn import_issue<S, B>(
     svc: &S,
     caller: &Caller,
     project_id: &str,
+    container: bool,
     body: B,
 ) -> Response<Full<Bytes>>
 where
@@ -698,6 +720,9 @@ where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
+    if container {
+        return import_container_issues(svc, caller, project_id, body).await;
+    }
     let bytes = match read_body(body, MAX_BCF_BYTES).await {
         Ok(b) => b,
         Err(resp) => return *resp,
@@ -753,6 +778,101 @@ where
         Ok(record) => json(StatusCode::CREATED, issue_response(record).to_json()),
         // A second import of the same guid into the project is a conflict, not a silent duplicate.
         Err(e) => repo_error(e),
+    }
+}
+
+async fn import_container_issues<S, B>(
+    svc: &S,
+    caller: &Caller,
+    project_id: &str,
+    body: B,
+) -> Response<Full<Bytes>>
+where
+    S: Services,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let bytes = match read_body(body, bcf::MAX_CONTAINER_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    let topics = match bcf::import_container(&bytes) {
+        Ok(t) => t,
+        Err(bcf::ImportError::UnknownStatus(s)) => {
+            return error_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_status",
+                &format!("topic status `{s}` is not supported"),
+            );
+        }
+        Err(e) => {
+            return error_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_bcf",
+                &e.to_string(),
+            )
+        }
+    };
+    if topics.is_empty() {
+        return error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_bcf",
+            "container has no topics",
+        );
+    }
+
+    let mut batch = Vec::with_capacity(topics.len());
+    for topic in topics {
+        let title = topic.title.trim().to_string();
+        if title.is_empty() || title.chars().count() > MAX_ISSUE_TITLE_CHARS {
+            return error_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_title",
+                &format!("topic {}: title must be 1 to 200 characters", topic.guid),
+            );
+        }
+        let id = svc.new_id();
+        if !is_uuid(&id) {
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+        batch.push(NewIssue {
+            id,
+            project_id: project_id.to_string(),
+            title,
+            status: topic.status,
+            created_by: caller.user.clone(),
+            assigned_to: None,
+            description: topic.description,
+            bcf_guid: Some(topic.guid),
+        });
+    }
+
+    // One transaction: a guid clash with anything stored, or within the container, stores nothing.
+    match svc.issues().insert_many(&caller.tenant, &batch).await {
+        Ok(records) => {
+            let items: Vec<IssueResponse> = records.into_iter().map(issue_response).collect();
+            json(StatusCode::CREATED, issues_to_json(&items))
+        }
+        Err(e) => repo_error(e),
+    }
+}
+
+async fn export_container<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+) -> Response<Full<Bytes>> {
+    let issues = match svc.issues().list(tenant, project_id).await {
+        Ok(issues) => issues,
+        Err(e) => return repo_error(e),
+    };
+    match bcf::export_container(&issues) {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/zip")
+            .body(Full::new(Bytes::from(bytes)))
+            .expect("static response parts are valid"),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     }
 }
 

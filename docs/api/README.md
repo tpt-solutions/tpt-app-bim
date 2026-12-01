@@ -106,7 +106,7 @@ The token's `sub` must be a UUID as well as `tenant_id`. Other tokens get `401`.
 
 ## BCF interchange
 
-One issue is one BCF topic in one markup document (`markup.bcf`, XML). A `.bcfzip` container with several topics is not supported yet.
+One issue is one BCF topic in one markup document (`markup.bcf`, XML). Several topics travel together in a `.bcfzip` container, described below.
 
 ### `POST /api/v1/projects/{pid}/issues/import`
 Body: a BCF markup document (UTF-8 XML, up to 1 MiB). The topic's title, status and description are taken. The topic guid is kept as `bcf_guid`. Returns `201` with the issue. The importer becomes `created_by`.
@@ -118,4 +118,8 @@ Errors: `422 invalid_bcf` (not XML, or no topic guid), `422 invalid_status` (a s
 ### `GET /api/v1/projects/{pid}/issues/{iid}/bcf`
 Returns `200` with `application/xml`: the issue as a BCF markup document. The topic guid is `bcf_guid` if the issue was imported, otherwise the issue id. Comments and viewpoints are empty. Returns `404` for another tenant's issue.
 
-The spec's bulk `GET /issues/export` is not built yet. It needs the `.bcfzip` container.
+### `GET /api/v1/projects/{pid}/issues/export`
+Returns `200` with `application/zip`: a BCF 2.1 container holding `bcf.version` and one `{guid}/markup.bcf` per issue. Comments and viewpoints are empty.
+
+### `POST /api/v1/projects/{pid}/issues/import` with `Content-Type: application/zip`
+Reads a container and creates one issue per topic in a single transaction, returning `201` with the new issues. If any topic is refused (a guid already in the project, a guid repeated in the container, an unsupported status, or a bad title), nothing is stored. The container is limited to 16 MiB, 1000 topics, 1 MiB per topic and 64 MiB uncompressed.

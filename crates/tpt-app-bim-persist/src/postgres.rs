@@ -335,6 +335,44 @@ impl Db {
         Ok(issue_from_row(&row))
     }
 
+    /// Insert several issues in one transaction. If any row fails, including on `Conflict` for a
+    /// duplicate `bcf_guid`, none are stored.
+    pub async fn create_issues(
+        &self,
+        tenant: &str,
+        rows: &[NewIssueRow<'_>],
+    ) -> Result<Vec<IssueRow>, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let sql = format!(
+            "INSERT INTO issues (id, project_id, title, status, assigned_to, created_by, description, bcf_guid) \
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $8, $4::text::uuid, $5::text::uuid, $6, $7) \
+             RETURNING {ISSUE_COLUMNS}"
+        );
+        let mut out = Vec::with_capacity(rows.len());
+        for new in rows {
+            let row = tx
+                .query_one(
+                    &sql,
+                    &[
+                        &new.id,
+                        &new.project_id,
+                        &new.title,
+                        &new.assigned_to,
+                        &new.created_by,
+                        &new.description,
+                        &new.bcf_guid,
+                        &new.status,
+                    ],
+                )
+                .await?;
+            out.push(issue_from_row(&row));
+        }
+        tx.commit().await?;
+        Ok(out)
+    }
+
     pub async fn list_issues(
         &self,
         tenant: &str,

@@ -29,8 +29,8 @@ Decided in the follow-up round (recommendations applied; reversible):
 Still open:
 - [x] JWT issuer: Supabase Auth, with a tenant claim added by an auth hook. `TPT_JWT_ISSUER` checks the `iss` claim. Recommended default, so it is marked as a default: the Supabase signing scheme is not yet verified (ADR-0009)
 - [ ] Verify the Supabase signing scheme before go-live; asymmetric keys would need a new verifier (ADR-0009, ADR-0006)
-- [x] tpt-construction consumed as a git dependency pinned to `65bdf5d` (published master), with `allow-git` in `deny.toml` (ADR-0007). Its sibling checkout has unpushed commits, so it is not used
-- [?] Engine commit `cbd84ed` in the sibling checkout is unpushed. Pushing to the engine repo is your call, so I have not pushed. The pin stays at `65bdf5d` until you do
+- [x] tpt-construction consumed as a git dependency pinned to `ec0a478` (published master; was `65bdf5d`), with `allow-git` in `deny.toml` (ADR-0007). Its sibling checkout has unpushed commits, so it is not used
+- [x] Engine pin updated to `ec0a478` after the owner pushed. It includes the glTF mesh export (`export_meshes`) and the IFC element meshes (`element_meshes`)
 - [x] Neutral model is not persisted in Phase 1. The stored IFC is the source of truth, and the neutral model is re-derived with `tpt-c-ifc::to_model` when needed. No serializer is needed, so the serde question (ADR-0003) does not block anything. Caching it is a later optimization
 - [?] Offline/edge sync (`rusqlite` + CRDT via `tpt-c-sync`): not scheduled in the spec's milestones
 - [?] MinIO for the integration test: no instance is available here yet
@@ -203,7 +203,7 @@ Deliverable: clash job queue, BCF issue UI, WebSocket sync, e2e clash→issue→
 - [x] Migration 0007: `description` and `bcf_guid`, with a unique index on (project, guid)
 - [x] `POST .../issues/import`: one BCF markup document, via tpt-c-bcf. Tests use the engine's own sample. Duplicate guid is `409`
 - [x] `GET .../issues/{iid}/bcf`: one issue as a markup document. Tenant-scoped
-- [ ] Bulk `GET /issues/export` and `.bcfzip` import/export. Needs a zip dependency. Decide the crate first (one of the policy-allowed MIT/Apache ones)
+- [x] Bulk `GET /issues/export` and `.bcfzip` import, via the `zip` crate (MIT, 9.9.0, deflate through flate2). The import is one transaction. Size limits are enforced on bytes read, not on the declared sizes
 - [ ] Assignee must exist in a user directory. The directory does not exist yet
 - [ ] Comments and viewpoints (BCF topics have them; we store neither yet)
 - [ ] BCF issue creation from viewpoints (needs the viewer, Phase 2.3)

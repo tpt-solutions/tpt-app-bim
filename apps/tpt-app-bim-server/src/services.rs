@@ -123,6 +123,31 @@ impl IssueRepo for PgAdapter {
             .map_err(to_repo_error)
     }
 
+    async fn insert_many(
+        &self,
+        tenant: &str,
+        issues: &[NewIssue],
+    ) -> Result<Vec<IssueRecord>, RepoError> {
+        let rows: Vec<NewIssueRow> = issues
+            .iter()
+            .map(|i| NewIssueRow {
+                id: &i.id,
+                project_id: &i.project_id,
+                title: &i.title,
+                status: &i.status,
+                created_by: &i.created_by,
+                assigned_to: i.assigned_to.as_deref(),
+                description: i.description.as_deref(),
+                bcf_guid: i.bcf_guid.as_deref(),
+            })
+            .collect();
+        self.db
+            .create_issues(tenant, &rows)
+            .await
+            .map(|rs| rs.into_iter().map(issue_record).collect())
+            .map_err(to_repo_error)
+    }
+
     async fn list(&self, tenant: &str, project_id: &str) -> Result<Vec<IssueRecord>, RepoError> {
         self.db
             .list_issues(tenant, project_id)

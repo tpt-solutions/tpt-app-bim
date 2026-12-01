@@ -91,6 +91,111 @@ pub fn export(issue: &IssueRecord) -> String {
     markup.to_xml()
 }
 
+/// Largest `.bcfzip` accepted on import.
+pub const MAX_CONTAINER_BYTES: usize = 16 * 1024 * 1024;
+/// Most topics one container may hold.
+pub const MAX_TOPICS: usize = 1000;
+/// Largest uncompressed markup document. Declared sizes in a zip can be forged, so this is enforced
+/// on the bytes actually read.
+const MAX_MARKUP_BYTES: u64 = 1024 * 1024;
+/// Largest uncompressed total across all markup documents in one container.
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+
+const VERSION_XML: &str =
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Version VersionId=\"2.1\"/>\n";
+
+/// The BCF topic guid for an issue. This is the imported guid if there is one, otherwise the issue id.
+pub fn topic_guid(issue: &IssueRecord) -> String {
+    issue.bcf_guid.clone().unwrap_or_else(|| issue.id.clone())
+}
+
+/// Pack issues into a BCF 2.1 container: `bcf.version` plus one `{guid}/markup.bcf` per issue.
+pub fn export_container(issues: &[IssueRecord]) -> Result<Vec<u8>, String> {
+    use std::io::{Cursor, Write};
+
+    let options = zip::write::SimpleFileOptions::default()
+        .compression_method(zip::CompressionMethod::Deflated);
+    let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    writer
+        .start_file("bcf.version", options)
+        .map_err(|e| e.to_string())?;
+    writer
+        .write_all(VERSION_XML.as_bytes())
+        .map_err(|e| e.to_string())?;
+    for issue in issues {
+        writer
+            .start_file(format!("{}/markup.bcf", topic_guid(issue)), options)
+            .map_err(|e| e.to_string())?;
+        writer
+            .write_all(export(issue).as_bytes())
+            .map_err(|e| e.to_string())?;
+    }
+    writer
+        .finish()
+        .map(Cursor::into_inner)
+        .map_err(|e| e.to_string())
+}
+
+/// Read every topic from a BCF container. Other entries (version, viewpoints) are skipped.
+/// Anything that breaks the limits above, or a guid that appears twice, refuses the whole container.
+pub fn import_container(bytes: &[u8]) -> Result<Vec<Imported>, ImportError> {
+    use std::collections::HashSet;
+    use std::io::{Cursor, Read};
+
+    let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
+        .map_err(|e| ImportError::Malformed(format!("not a BCF container: {e}")))?;
+    let mut topics = Vec::new();
+    let mut seen = HashSet::new();
+    let mut total: u64 = 0;
+
+    for index in 0..archive.len() {
+        let mut file = archive
+            .by_index(index)
+            .map_err(|e| ImportError::Malformed(format!("unreadable container entry: {e}")))?;
+        let name = file
+            .name()
+            .map_err(|e| ImportError::Malformed(format!("unreadable entry name: {e}")))?
+            .to_string();
+        let is_topic = name.ends_with("/markup.bcf") && name.matches('/').count() == 1;
+        if !is_topic {
+            continue;
+        }
+        let mut text = String::new();
+        // Read at most one byte past the limit, so an oversized entry is detected, not trusted.
+        let read = file
+            .by_ref()
+            .take(MAX_MARKUP_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| ImportError::Malformed(format!("{name} is not UTF-8 text")))?;
+        if read as u64 > MAX_MARKUP_BYTES {
+            return Err(ImportError::Malformed(format!(
+                "{name} is larger than 1 MiB"
+            )));
+        }
+        total += read as u64;
+        if total > MAX_TOTAL_BYTES {
+            return Err(ImportError::Malformed(
+                "container is larger than 64 MiB uncompressed".into(),
+            ));
+        }
+
+        let topic = import(&text)?;
+        if !seen.insert(topic.guid.clone()) {
+            return Err(ImportError::Malformed(format!(
+                "topic guid {} appears more than once",
+                topic.guid
+            )));
+        }
+        topics.push(topic);
+        if topics.len() > MAX_TOPICS {
+            return Err(ImportError::Malformed(format!(
+                "more than {MAX_TOPICS} topics"
+            )));
+        }
+    }
+    Ok(topics)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +242,26 @@ mod tests {
         r.bcf_guid = None;
         let back = import(&export(&r)).unwrap();
         assert_eq!(back.guid, r.id);
+    }
+
+    #[test]
+    fn container_round_trips_and_refuses_oversized_topics() {
+        let mut r = record();
+        let a = import_container(&export_container(std::slice::from_ref(&r)).unwrap()).unwrap();
+        assert_eq!(a.len(), 1);
+        assert_eq!(a[0].guid, "topic-1");
+
+        r.description = Some("x".repeat(2 * 1024 * 1024));
+        let err = import_container(&export_container(&[r]).unwrap()).unwrap_err();
+        assert!(matches!(err, ImportError::Malformed(m) if m.contains("larger")));
+    }
+
+    #[test]
+    fn container_refuses_bytes_that_are_not_a_zip() {
+        assert!(matches!(
+            import_container(b"plain text"),
+            Err(ImportError::Malformed(_))
+        ));
     }
 
     #[test]

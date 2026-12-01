@@ -17,6 +17,8 @@ http-body-util.workspace = true
 nanojson.workspace = true
 tpt-app-bim-auth.workspace = true
 tpt-c-bcf.workspace = true
+zip.workspace = true
+flate2.workspace = true
 tpt-c-ifc.workspace = true
 
 [dev-dependencies]
