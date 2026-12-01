@@ -852,6 +852,7 @@ dependencies = [
  "nanojson",
  "tokio",
  "tpt-app-bim-auth",
+ "tpt-c-bcf",
  "tpt-c-ifc",
 ]
 
@@ -907,6 +908,15 @@ version = "0.1.0"
 dependencies = [
  "tpt-c-ifc",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "tpt-c-bcf"
+version = "0.1.0"
+source = "git+https://github.com/tpt-solutions/tpt-construction.git?rev=65bdf5d551485dff16602f5464d5c8cb9efc9928#65bdf5d551485dff16602f5464d5c8cb9efc9928"
+dependencies = [
+ "serde",
+ "thiserror",
 ]
 
 [[package]]

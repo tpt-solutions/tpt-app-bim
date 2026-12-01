@@ -18,7 +18,7 @@ use tpt_app_bim_api::{
 use tpt_app_bim_auth::Validator;
 use tpt_app_bim_persist::{
     object_store::{ObjectStore, ObjectStoreConfig},
-    postgres::{pool, Db, DbError, IssueRow, ModelRow, ProjectRow},
+    postgres::{pool, Db, DbError, IssueRow, ModelRow, NewIssueRow, ProjectRow},
     sigv4::Credentials,
 };
 
@@ -106,15 +106,18 @@ impl ProjectRepo for PgAdapter {
 
 impl IssueRepo for PgAdapter {
     async fn insert(&self, tenant: &str, i: &NewIssue) -> Result<IssueRecord, RepoError> {
+        let row = NewIssueRow {
+            id: &i.id,
+            project_id: &i.project_id,
+            title: &i.title,
+            status: &i.status,
+            created_by: &i.created_by,
+            assigned_to: i.assigned_to.as_deref(),
+            description: i.description.as_deref(),
+            bcf_guid: i.bcf_guid.as_deref(),
+        };
         self.db
-            .create_issue(
-                tenant,
-                &i.id,
-                &i.project_id,
-                &i.title,
-                &i.created_by,
-                i.assigned_to.as_deref(),
-            )
+            .create_issue(tenant, &row)
             .await
             .map(issue_record)
             .map_err(to_repo_error)
@@ -125,6 +128,14 @@ impl IssueRepo for PgAdapter {
             .list_issues(tenant, project_id)
             .await
             .map(|rows| rows.into_iter().map(issue_record).collect())
+            .map_err(to_repo_error)
+    }
+
+    async fn get(&self, tenant: &str, issue_id: &str) -> Result<Option<IssueRecord>, RepoError> {
+        self.db
+            .get_issue(tenant, issue_id)
+            .await
+            .map(|row| row.map(issue_record))
             .map_err(to_repo_error)
     }
 
@@ -243,6 +254,8 @@ fn issue_record(r: IssueRow) -> IssueRecord {
         created_by: r.created_by,
         created_at: r.created_at,
         updated_at: r.updated_at,
+        description: r.description,
+        bcf_guid: r.bcf_guid,
     }
 }
 

@@ -19,7 +19,7 @@ use http_body_util::{BodyExt, Full, LengthLimitError, Limited};
 use tpt_app_bim_auth::{Claims, Validator};
 
 use crate::{
-    ifc,
+    bcf, ifc,
     payload::{
         issues_to_json, ErrorResponse, IssueCreate, IssueResponse, IssueUpdate, ModelResponse,
         ProjectCreate, ProjectResponse,
@@ -134,6 +134,9 @@ impl IssueRepo for Unconfigured {
         match *self {}
     }
     async fn list(&self, _t: &str, _p: &str) -> Result<Vec<IssueRecord>, RepoError> {
+        match *self {}
+    }
+    async fn get(&self, _t: &str, _id: &str) -> Result<Option<IssueRecord>, RepoError> {
         match *self {}
     }
     async fn update(&self, _t: &str, _id: &str, _p: &IssuePatch) -> Result<IssueRecord, RepoError> {
@@ -255,6 +258,24 @@ where
                 return unauthorized();
             };
             update_issue(svc, &caller.tenant, iid, req.into_body()).await
+        }
+        (&Method::POST, ["api", "v1", "projects", pid, "issues", "import"]) => {
+            if !is_uuid(pid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(caller) = authenticate_caller(svc, req.headers()) else {
+                return unauthorized();
+            };
+            import_issue(svc, &caller, pid, req.into_body()).await
+        }
+        (&Method::GET, ["api", "v1", "projects", pid, "issues", iid, "bcf"]) => {
+            if !is_uuid(pid) || !is_uuid(iid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(caller) = authenticate_caller(svc, req.headers()) else {
+                return unauthorized();
+            };
+            export_issue(svc, &caller.tenant, iid).await
         }
         _ => error(StatusCode::NOT_FOUND, "not_found"),
     }
@@ -554,8 +575,11 @@ where
         id: svc.new_id(),
         project_id: project_id.to_string(),
         title: title.to_string(),
+        status: "open".to_string(),
         created_by: caller.user.clone(),
         assigned_to: input.assigned_to,
+        description: None,
+        bcf_guid: None,
     };
     if !is_uuid(&new.id) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
@@ -655,6 +679,92 @@ fn issue_response(r: IssueRecord) -> IssueResponse {
         created_by: r.created_by,
         created_at: r.created_at,
         updated_at: r.updated_at,
+        description: r.description,
+        bcf_guid: r.bcf_guid,
+    }
+}
+
+/// Longest BCF markup accepted. One topic is far smaller than this.
+pub const MAX_BCF_BYTES: usize = 1024 * 1024;
+
+async fn import_issue<S, B>(
+    svc: &S,
+    caller: &Caller,
+    project_id: &str,
+    body: B,
+) -> Response<Full<Bytes>>
+where
+    S: Services,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let bytes = match read_body(body, MAX_BCF_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_bcf",
+            "BCF markup must be UTF-8",
+        );
+    };
+    let imported = match bcf::import(text) {
+        Ok(i) => i,
+        Err(bcf::ImportError::UnknownStatus(s)) => {
+            return error_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_status",
+                &format!("topic status `{s}` is not supported"),
+            );
+        }
+        Err(e) => {
+            return error_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_bcf",
+                &e.to_string(),
+            )
+        }
+    };
+    let title = imported.title.trim();
+    if title.is_empty() || title.chars().count() > MAX_ISSUE_TITLE_CHARS {
+        return error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_title",
+            "topic title must be 1 to 200 characters",
+        );
+    }
+
+    // BCF assignees and authors are free text, not our user ids, so they are not stored.
+    let new = NewIssue {
+        id: svc.new_id(),
+        project_id: project_id.to_string(),
+        title: title.to_string(),
+        status: imported.status,
+        created_by: caller.user.clone(),
+        assigned_to: None,
+        description: imported.description,
+        bcf_guid: Some(imported.guid),
+    };
+    if !is_uuid(&new.id) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    }
+    match svc.issues().insert(&caller.tenant, &new).await {
+        Ok(record) => json(StatusCode::CREATED, issue_response(record).to_json()),
+        // A second import of the same guid into the project is a conflict, not a silent duplicate.
+        Err(e) => repo_error(e),
+    }
+}
+
+async fn export_issue<S: Services>(svc: &S, tenant: &str, issue_id: &str) -> Response<Full<Bytes>> {
+    match svc.issues().get(tenant, issue_id).await {
+        Ok(Some(record)) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/xml")
+            .body(Full::new(Bytes::from(bcf::export(&record))))
+            .expect("static response parts are valid"),
+        Ok(None) => error(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => repo_error(e),
     }
 }
 

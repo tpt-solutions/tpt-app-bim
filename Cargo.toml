@@ -49,3 +49,4 @@ tpt-c-ifc = { git = "https://github.com/tpt-solutions/tpt-construction.git", rev
 tpt-c-ids = { git = "https://github.com/tpt-solutions/tpt-construction.git", rev = "65bdf5d551485dff16602f5464d5c8cb9efc9928", version = "0.1.0" }
 tpt-app-bim-persist = { path = "crates/tpt-app-bim-persist", version = "0.1.0" }
 wasm-bindgen = "=0.2.126"
+tpt-c-bcf = { git = "https://github.com/tpt-solutions/tpt-construction.git", rev = "65bdf5d551485dff16602f5464d5c8cb9efc9928", version = "0.1.0" }

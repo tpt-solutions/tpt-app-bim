@@ -9,7 +9,7 @@
 //!   TPT_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:5544/tpt_test cargo test -p tpt-app-bim-persist --test postgres
 
 use tokio_postgres::{Config, NoTls};
-use tpt_app_bim_persist::postgres::{pool, Db, DbError};
+use tpt_app_bim_persist::postgres::{pool, Db, DbError, NewIssueRow};
 
 const TENANT_A: &str = "00000000-0000-0000-0000-00000000000a";
 const TENANT_B: &str = "00000000-0000-0000-0000-00000000000b";
@@ -95,12 +95,44 @@ async fn adapter_isolates_tenants() {
     const ISSUE: &str = "00000000-0000-0000-0000-000000000030";
     const USER: &str = "00000000-0000-0000-0000-0000000000e1";
     let created = db
-        .create_issue(TENANT_A, ISSUE, PROJECT, "Column clash", USER, None)
+        .create_issue(
+            TENANT_A,
+            &NewIssueRow {
+                id: ISSUE,
+                project_id: PROJECT,
+                title: "Column clash",
+                status: "open",
+                created_by: USER,
+                assigned_to: None,
+                description: Some("Two columns overlap."),
+                bcf_guid: Some("topic-1"),
+            },
+        )
         .await
         .unwrap();
     assert_eq!(created.status, "open");
     assert_eq!(created.assigned_to, None);
     assert_eq!(created.created_by, USER);
+    assert_eq!(created.description.as_deref(), Some("Two columns overlap."));
+    assert_eq!(created.bcf_guid.as_deref(), Some("topic-1"));
+
+    // The same BCF guid cannot be used twice in one project.
+    let dup = db
+        .create_issue(
+            TENANT_A,
+            &NewIssueRow {
+                id: "00000000-0000-0000-0000-000000000031",
+                project_id: PROJECT,
+                title: "Duplicate",
+                status: "open",
+                created_by: USER,
+                assigned_to: None,
+                description: None,
+                bcf_guid: Some("topic-1"),
+            },
+        )
+        .await;
+    assert!(matches!(dup, Err(DbError::Conflict)), "{dup:?}");
 
     let renamed = db
         .update_issue(

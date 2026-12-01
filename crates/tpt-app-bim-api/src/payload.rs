@@ -269,6 +269,8 @@ pub struct IssueResponse {
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
+    pub description: Option<String>,
+    pub bcf_guid: Option<String>,
 }
 
 impl IssueResponse {
@@ -317,6 +319,16 @@ fn write_issue<W: nanojson::Write>(
     s.string(&item.created_at)?;
     s.member("updated_at")?;
     s.string(&item.updated_at)?;
+    s.member("description")?;
+    match &item.description {
+        Some(v) => s.string(v)?,
+        None => s.null()?,
+    }
+    s.member("bcf_guid")?;
+    match &item.bcf_guid {
+        Some(v) => s.string(v)?,
+        None => s.null()?,
+    }
     s.object_end()
 }
 

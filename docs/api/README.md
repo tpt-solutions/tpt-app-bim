@@ -103,3 +103,19 @@ Issue errors: `422 invalid_title`, `422 invalid_status`, `422 invalid_assignee` 
 ## Token subject
 
 The token's `sub` must be a UUID as well as `tenant_id`. Other tokens get `401`. This matches the uuid columns in the database.
+
+## BCF interchange
+
+One issue is one BCF topic in one markup document (`markup.bcf`, XML). A `.bcfzip` container with several topics is not supported yet.
+
+### `POST /api/v1/projects/{pid}/issues/import`
+Body: a BCF markup document (UTF-8 XML, up to 1 MiB). The topic's title, status and description are taken. The topic guid is kept as `bcf_guid`. Returns `201` with the issue. The importer becomes `created_by`.
+
+Not kept: the topic's author, priority, due date, assignee (BCF assignees are free text, not user ids), comments and viewpoints. A second import of the same guid into one project returns `409 conflict`.
+
+Errors: `422 invalid_bcf` (not XML, or no topic guid), `422 invalid_status` (a status we do not store), `422 invalid_title`, `413 too_large`.
+
+### `GET /api/v1/projects/{pid}/issues/{iid}/bcf`
+Returns `200` with `application/xml`: the issue as a BCF markup document. The topic guid is `bcf_guid` if the issue was imported, otherwise the issue id. Comments and viewpoints are empty. Returns `404` for another tenant's issue.
+
+The spec's bulk `GET /issues/export` is not built yet. It needs the `.bcfzip` container.

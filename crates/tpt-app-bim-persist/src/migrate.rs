@@ -48,6 +48,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: "0006_model_status",
         sql: include_str!("../../../migrations/0006_model_status.sql"),
     },
+    Migration {
+        version: "0007_issue_bcf",
+        sql: include_str!("../../../migrations/0007_issue_bcf.sql"),
+    },
 ];
 
 /// Advisory lock key for migration runs. Arbitrary, but fixed across releases.

@@ -122,6 +122,9 @@ pub struct IssueRecord {
     pub created_by: String,
     pub created_at: String,
     pub updated_at: String,
+    pub description: Option<String>,
+    /// The topic guid from an imported BCF markup, if any.
+    pub bcf_guid: Option<String>,
 }
 
 /// Data for a new issue.
@@ -130,8 +133,12 @@ pub struct NewIssue {
     pub id: String,
     pub project_id: String,
     pub title: String,
+    /// One of open, in_progress, resolved, closed.
+    pub status: String,
     pub created_by: String,
     pub assigned_to: Option<String>,
+    pub description: Option<String>,
+    pub bcf_guid: Option<String>,
 }
 
 /// A partial update. `None` leaves a field unchanged. For `assigned_to`, `Some(None)` unassigns.
@@ -155,6 +162,12 @@ pub trait IssueRepo: Send + Sync {
         tenant: &str,
         project_id: &str,
     ) -> impl Future<Output = Result<Vec<IssueRecord>, RepoError>> + Send;
+    /// `Ok(None)` if the issue does not exist or is not the tenant's.
+    fn get(
+        &self,
+        tenant: &str,
+        issue_id: &str,
+    ) -> impl Future<Output = Result<Option<IssueRecord>, RepoError>> + Send;
     /// Fails with `NotVisible` if the issue does not exist or is not the tenant's.
     fn update(
         &self,

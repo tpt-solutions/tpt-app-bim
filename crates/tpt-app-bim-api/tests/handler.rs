@@ -692,15 +692,27 @@ impl IssueRepo for FakeRepo {
         if !self.owns(tenant, &i.project_id) {
             return Err(RepoError::NotVisible);
         }
+        // Like the unique index on (project_id, bcf_guid): one guid per project.
+        if let Some(guid) = &i.bcf_guid {
+            let taken =
+                self.issues.lock().unwrap().iter().any(|(_, r)| {
+                    r.project_id == i.project_id && r.bcf_guid.as_deref() == Some(guid)
+                });
+            if taken {
+                return Err(RepoError::Conflict);
+            }
+        }
         let record = IssueRecord {
             id: i.id.clone(),
             project_id: i.project_id.clone(),
             title: i.title.clone(),
-            status: "open".into(),
+            status: i.status.clone(),
             assigned_to: i.assigned_to.clone(),
             created_by: i.created_by.clone(),
             created_at: "2026-12-03T00:00:00Z".into(),
             updated_at: "2026-12-03T00:00:00Z".into(),
+            description: i.description.clone(),
+            bcf_guid: i.bcf_guid.clone(),
         };
         self.issues
             .lock()
@@ -718,6 +730,16 @@ impl IssueRepo for FakeRepo {
             .filter(|(t, r)| t == tenant && r.project_id == project_id)
             .map(|(_, r)| r.clone())
             .collect())
+    }
+
+    async fn get(&self, tenant: &str, issue_id: &str) -> Result<Option<IssueRecord>, RepoError> {
+        Ok(self
+            .issues
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(t, r)| t == tenant && r.id == issue_id)
+            .map(|(_, r)| r.clone()))
     }
 
     async fn update(
@@ -975,4 +997,143 @@ async fn token_subject_must_be_a_uuid() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+const BCF_SAMPLE: &[u8] = include_bytes!("fixtures/markup.bcf");
+
+fn import_uri(project: &str) -> String {
+    format!("/api/v1/projects/{project}/issues/import")
+}
+
+fn first_id(body: &str) -> String {
+    body.split(r#""id":""#)
+        .nth(1)
+        .and_then(|s| s.split('"').next())
+        .expect("id in response")
+        .to_string()
+}
+
+#[tokio::test]
+async fn bcf_import_then_export_round_trips() {
+    let svc = Fake::new();
+    let (status, body) = send(
+        Some(&svc),
+        Method::POST,
+        &import_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        BCF_SAMPLE.to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(
+        body.contains(r#""title":"Wall clashes with beam""#),
+        "{body}"
+    );
+    assert!(body.contains(r#""status":"in_progress""#), "{body}");
+    assert!(body.contains(r#""bcf_guid":"topic-1""#), "{body}");
+    assert!(
+        body.contains(r#""description":"Two elements overlap.""#),
+        "{body}"
+    );
+    let id = first_id(&body);
+
+    let (status, xml) = send(
+        Some(&svc),
+        Method::GET,
+        &format!("/api/v1/projects/{PROJECT_A}/issues/{id}/bcf"),
+        Some(token(TENANT_A)),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        xml.contains(r#"Guid="topic-1""#) && xml.contains("Wall clashes with beam"),
+        "{xml}"
+    );
+
+    // Tenant B cannot export A's topic.
+    let (status, _) = send(
+        Some(&svc),
+        Method::GET,
+        &format!("/api/v1/projects/{PROJECT_A}/issues/{id}/bcf"),
+        Some(token(TENANT_B)),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn bcf_reimport_of_the_same_guid_is_a_conflict() {
+    let svc = Fake::new();
+    let (first, _) = send(
+        Some(&svc),
+        Method::POST,
+        &import_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        BCF_SAMPLE.to_vec(),
+    )
+    .await;
+    assert_eq!(first, StatusCode::CREATED);
+    let (second, body) = send(
+        Some(&svc),
+        Method::POST,
+        &import_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        BCF_SAMPLE.to_vec(),
+    )
+    .await;
+    assert_eq!(second, StatusCode::CONFLICT, "{body}");
+}
+
+#[tokio::test]
+async fn bcf_import_refuses_bad_input() {
+    let svc = Fake::new();
+    let uri = import_uri(PROJECT_A);
+    let unknown = String::from_utf8(BCF_SAMPLE.to_vec())
+        .unwrap()
+        .replace("in_progress", "on_hold");
+    let cases: Vec<(Vec<u8>, StatusCode, &str)> = vec![
+        (
+            b"not xml at all".to_vec(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_bcf",
+        ),
+        (
+            unknown.into_bytes(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_status",
+        ),
+        (
+            vec![0xff, 0xfe, 0x00],
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_bcf",
+        ),
+        (
+            vec![b'a'; tpt_app_bim_api::handler::MAX_BCF_BYTES + 1],
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too_large",
+        ),
+    ];
+    for (body, expected, code) in cases {
+        let (status, text) =
+            send(Some(&svc), Method::POST, &uri, Some(token(TENANT_A)), body).await;
+        assert_eq!(status, expected, "{text}");
+        assert!(text.contains(code), "{text}");
+    }
+    assert!(svc.models.issues.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn bcf_export_of_unknown_issue_is_404() {
+    let svc = Fake::new();
+    let (status, _) = send(
+        Some(&svc),
+        Method::GET,
+        &format!("/api/v1/projects/{PROJECT_A}/issues/00000000-0000-4000-8000-0000000000ff/bcf"),
+        Some(token(TENANT_A)),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }

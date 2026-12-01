@@ -6,6 +6,7 @@
 //! - [`ifc`]: parse and summarize an uploaded IFC file via tpt-c-ifc.
 //! - [`payload`]: nanojson payloads.
 
+pub mod bcf;
 pub mod handler;
 pub mod ifc;
 pub mod payload;

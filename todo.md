@@ -197,12 +197,15 @@ Deliverable: clash job queue, BCF issue UI, WebSocket sync, e2e clash→issue→
 - [ ] Clash visualization in viewer
 
 ### 3.2 BCF issues
-- [x] `POST`, `GET` list and `PATCH` for issues under `/projects/{pid}/issues`. Tenant-scoped, with RLS over the issues table (migrations 0004 and 0005)
+- [x] `POST`, `GET` list and `PATCH` for issues under `/projects/{pid}/issues`. Tenant-scoped, with RLS over the issues table
 - [x] Validation: title 1 to 200 characters, status from the four spec values, assignee must be a UUID. Tested with fakes and over HTTP on the real database
 - [x] Token `sub` must be a UUID, since `created_by` is a uuid column
+- [x] Migration 0007: `description` and `bcf_guid`, with a unique index on (project, guid)
+- [x] `POST .../issues/import`: one BCF markup document, via tpt-c-bcf. Tests use the engine's own sample. Duplicate guid is `409`
+- [x] `GET .../issues/{iid}/bcf`: one issue as a markup document. Tenant-scoped
+- [ ] Bulk `GET /issues/export` and `.bcfzip` import/export. Needs a zip dependency. Decide the crate first (one of the policy-allowed MIT/Apache ones)
 - [ ] Assignee must exist in a user directory. The directory does not exist yet
-- [ ] `POST /issues/import` (BCF via tpt-c-bcf). Not started. Check the pinned engine has the BCF API first
-- [ ] `GET /issues/export` (BCF via tpt-c-bcf). Not started
+- [ ] Comments and viewpoints (BCF topics have them; we store neither yet)
 - [ ] BCF issue creation from viewpoints (needs the viewer, Phase 2.3)
 - [ ] Issue UI: list, detail, status transitions (open | in_progress | resolved | closed)
 

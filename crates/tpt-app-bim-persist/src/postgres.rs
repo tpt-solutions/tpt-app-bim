@@ -41,6 +41,8 @@ pub struct IssueRow {
     pub assigned_to: Option<String>,
     pub created_by: String,
     pub created_at: String,
+    pub description: Option<String>,
+    pub bcf_guid: Option<String>,
     pub updated_at: String,
 }
 
@@ -300,26 +302,33 @@ impl Db {
         Ok(deleted == 1)
     }
 
-    /// Insert an issue with status `open`. Fails with `Forbidden` if the project is not visible to `tenant`.
+    /// Insert an issue with status `open`. Fails with `Forbidden` if the project is not visible to
+    /// `tenant`, and with `Conflict` if `bcf_guid` is already used in the project.
     pub async fn create_issue(
         &self,
         tenant: &str,
-        id: &str,
-        project_id: &str,
-        title: &str,
-        created_by: &str,
-        assigned_to: Option<&str>,
+        new: &NewIssueRow<'_>,
     ) -> Result<IssueRow, DbError> {
         let mut client = self.checkout().await?;
         let tx = client.transaction().await?;
         set_tenant(&tx, tenant).await?;
         let row = tx
             .query_one(
-                "INSERT INTO issues (id, project_id, title, status, assigned_to, created_by) \
-                 VALUES ($1::text::uuid, $2::text::uuid, $3, 'open', $4::text::uuid, $5::text::uuid) \
-                 RETURNING id::text, project_id::text, title, status, assigned_to::text, \
-                           created_by::text, created_at::text, updated_at::text",
-                &[&id, &project_id, &title, &assigned_to, &created_by],
+                &format!(
+                    "INSERT INTO issues (id, project_id, title, status, assigned_to, created_by, description, bcf_guid) \
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, $8, $4::text::uuid, $5::text::uuid, $6, $7) \
+                     RETURNING {ISSUE_COLUMNS}"
+                ),
+                &[
+                    &new.id,
+                    &new.project_id,
+                    &new.title,
+                    &new.assigned_to,
+                    &new.created_by,
+                    &new.description,
+                    &new.bcf_guid,
+                    &new.status,
+                ],
             )
             .await?;
         tx.commit().await?;
@@ -336,14 +345,29 @@ impl Db {
         set_tenant(&tx, tenant).await?;
         let rows = tx
             .query(
-                "SELECT id::text, project_id::text, title, status, assigned_to::text, \
-                        created_by::text, created_at::text, updated_at::text \
-                 FROM issues WHERE project_id = $1::text::uuid ORDER BY created_at, id",
+                &format!(
+                    "SELECT {ISSUE_COLUMNS} FROM issues WHERE project_id = $1::text::uuid ORDER BY created_at, id"
+                ),
                 &[&project_id],
             )
             .await?;
         tx.commit().await?;
         Ok(rows.iter().map(issue_from_row).collect())
+    }
+
+    /// Fetch one issue. `None` if it does not exist or is not visible to `tenant`.
+    pub async fn get_issue(&self, tenant: &str, id: &str) -> Result<Option<IssueRow>, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let row = tx
+            .query_opt(
+                &format!("SELECT {ISSUE_COLUMNS} FROM issues WHERE id = $1::text::uuid"),
+                &[&id],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(row.as_ref().map(issue_from_row))
     }
 
     /// Apply a partial update. `None` for `title` or `status` leaves it unchanged. `assign` says
@@ -363,14 +387,15 @@ impl Db {
         set_tenant(&tx, tenant).await?;
         let row = tx
             .query_opt(
-                "UPDATE issues SET \
-                     title = COALESCE($2, title), \
-                     status = COALESCE($3, status), \
-                     assigned_to = CASE WHEN $4 THEN $5::text::uuid ELSE assigned_to END, \
-                     updated_at = NOW() \
-                 WHERE id = $1::text::uuid \
-                 RETURNING id::text, project_id::text, title, status, assigned_to::text, \
-                           created_by::text, created_at::text, updated_at::text",
+                &format!(
+                    "UPDATE issues SET \
+                         title = COALESCE($2, title), \
+                         status = COALESCE($3, status), \
+                         assigned_to = CASE WHEN $4 THEN $5::text::uuid ELSE assigned_to END, \
+                         updated_at = NOW() \
+                     WHERE id = $1::text::uuid \
+                     RETURNING {ISSUE_COLUMNS}"
+                ),
                 &[&id, &title, &status, &assign, &assigned_to],
             )
             .await?;
@@ -396,9 +421,14 @@ fn issue_from_row(r: &tokio_postgres::Row) -> IssueRow {
         created_by: r.get(5),
         created_at: r.get(6),
         updated_at: r.get(7),
+        description: r.get(8),
+        bcf_guid: r.get(9),
     }
 }
 
+/// Column list shared by every issue query. Keep it in step with `issue_from_row`.
+const ISSUE_COLUMNS: &str = "id::text, project_id::text, title, status, assigned_to::text, \
+    created_by::text, created_at::text, updated_at::text, description, bcf_guid";
 fn project_from_row(r: &tokio_postgres::Row) -> ProjectRow {
     ProjectRow {
         id: r.get(0),
@@ -422,4 +452,17 @@ async fn set_tenant(tx: &tokio_postgres::Transaction<'_>, tenant: &str) -> Resul
     tx.execute("SELECT set_config('app.tenant_id', $1, true)", &[&tenant])
         .await?;
     Ok(())
+}
+
+/// Input for [`Db::create_issue`].
+#[derive(Debug, Clone, Copy)]
+pub struct NewIssueRow<'a> {
+    pub id: &'a str,
+    pub project_id: &'a str,
+    pub title: &'a str,
+    pub status: &'a str,
+    pub created_by: &'a str,
+    pub assigned_to: Option<&'a str>,
+    pub description: Option<&'a str>,
+    pub bcf_guid: Option<&'a str>,
 }
