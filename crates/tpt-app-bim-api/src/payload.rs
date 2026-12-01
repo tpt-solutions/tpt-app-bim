@@ -1,0 +1,291 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! JSON payloads for the HTTP API (spec §7). Encoded with nanojson.
+//!
+//! Serialization and parsing are written by hand. nanojson's derive macros are
+//! not used, because the spec bans proc-macros for payloads (docs/adr/0003).
+//! Parsing is strict: unknown fields are rejected, since both ends of these
+//! payloads are this codebase.
+
+use std::fmt;
+
+/// Response for a single model (`GET /api/v1/projects/:pid/models/:mid`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelResponse {
+    pub id: String,
+    pub project_id: String,
+    pub name: String,
+    pub created_at: String,
+}
+
+/// Response for a project (`GET /api/v1/projects/:pid`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectResponse {
+    pub id: String,
+    pub name: String,
+    pub created_at: String,
+}
+
+/// Request body for creating a project (`POST /api/v1/projects`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectCreate {
+    pub name: String,
+}
+
+impl ProjectCreate {
+    pub fn from_json(src: &[u8]) -> Result<Self, PayloadError> {
+        let mut f = Fields::new(&["name"]);
+        decode(src, &mut f)?;
+        Ok(Self {
+            name: f.take("name")?,
+        })
+    }
+}
+
+/// Error body returned with non-2xx responses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ErrorResponse {
+    pub error: String,
+}
+
+/// Payload encoding or decoding failure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PayloadError(String);
+
+impl fmt::Display for PayloadError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "invalid payload: {}", self.0)
+    }
+}
+
+impl std::error::Error for PayloadError {}
+
+impl ModelResponse {
+    pub fn to_json(&self) -> String {
+        encode(&[
+            ("id", &self.id),
+            ("project_id", &self.project_id),
+            ("name", &self.name),
+            ("created_at", &self.created_at),
+        ])
+    }
+
+    pub fn from_json(src: &[u8]) -> Result<Self, PayloadError> {
+        let mut f = Fields::new(&["id", "project_id", "name", "created_at"]);
+        decode(src, &mut f)?;
+        Ok(Self {
+            id: f.take("id")?,
+            project_id: f.take("project_id")?,
+            name: f.take("name")?,
+            created_at: f.take("created_at")?,
+        })
+    }
+}
+
+impl ProjectResponse {
+    pub fn to_json(&self) -> String {
+        encode(&[
+            ("id", &self.id),
+            ("name", &self.name),
+            ("created_at", &self.created_at),
+        ])
+    }
+
+    pub fn from_json(src: &[u8]) -> Result<Self, PayloadError> {
+        let mut f = Fields::new(&["id", "name", "created_at"]);
+        decode(src, &mut f)?;
+        Ok(Self {
+            id: f.take("id")?,
+            name: f.take("name")?,
+            created_at: f.take("created_at")?,
+        })
+    }
+}
+
+impl ErrorResponse {
+    pub fn to_json(&self) -> String {
+        encode(&[("error", &self.error)])
+    }
+}
+
+/// Encode an object of string fields, keys in the given order.
+fn encode(fields: &[(&str, &String)]) -> String {
+    nanojson::stringify_as(|s| {
+        s.object_begin()?;
+        for (key, value) in fields {
+            s.member(key)?;
+            s.string(value)?;
+        }
+        s.object_end()
+    })
+    // Only nesting depth can fail, and these objects are flat.
+    .expect("flat string object always encodes")
+}
+
+/// Collects string fields from one object, rejecting unknown and missing keys.
+struct Fields {
+    expected: &'static [&'static str],
+    values: Vec<(&'static str, Option<String>)>,
+}
+
+impl Fields {
+    fn new(expected: &'static [&'static str]) -> Self {
+        Self {
+            expected,
+            values: expected.iter().map(|k| (*k, None)).collect(),
+        }
+    }
+
+    fn take(&mut self, key: &'static str) -> Result<String, PayloadError> {
+        self.values
+            .iter_mut()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, v)| v.take())
+            .ok_or_else(|| PayloadError(format!("missing field `{key}`")))
+    }
+}
+
+fn decode(src: &[u8], out: &mut Fields) -> Result<(), PayloadError> {
+    let expected = out.expected;
+    let parsed: Result<Vec<(String, String)>, nanojson::ParseError> =
+        nanojson::parse_as(src, |p| {
+            let mut pairs = Vec::new();
+            p.object_begin()?;
+            while let Some(key) = p.member_decoded()?.map(str::to_owned) {
+                let value = p.string()?.to_owned();
+                pairs.push((key, value));
+            }
+            p.object_end()?;
+            Ok(pairs)
+        });
+    let pairs = parsed.map_err(|e| PayloadError(e.to_string()))?;
+    for (key, value) in pairs {
+        let slot = expected
+            .iter()
+            .position(|k| *k == key)
+            .ok_or_else(|| PayloadError(format!("unknown field `{key}`")))?;
+        if out.values[slot].1.is_some() {
+            return Err(PayloadError(format!("duplicate field `{key}`")));
+        }
+        out.values[slot].1 = Some(value);
+    }
+    Ok(())
+}
+
+/// Encode a list of models as a JSON array.
+pub fn models_to_json(items: &[ModelResponse]) -> String {
+    nanojson::stringify_as(|s| {
+        s.array_begin()?;
+        for item in items {
+            s.object_begin()?;
+            for (key, value) in [
+                ("id", &item.id),
+                ("project_id", &item.project_id),
+                ("name", &item.name),
+                ("created_at", &item.created_at),
+            ] {
+                s.member(key)?;
+                s.string(value)?;
+            }
+            s.object_end()?;
+        }
+        s.array_end()
+    })
+    // Only nesting depth can fail, and this structure is two levels deep.
+    .expect("model list always encodes")
+}
+/// Encode a list of projects as a JSON array.
+pub fn projects_to_json(items: &[ProjectResponse]) -> String {
+    nanojson::stringify_as(|s| {
+        s.array_begin()?;
+        for item in items {
+            s.object_begin()?;
+            for (key, value) in [
+                ("id", &item.id),
+                ("name", &item.name),
+                ("created_at", &item.created_at),
+            ] {
+                s.member(key)?;
+                s.string(value)?;
+            }
+            s.object_end()?;
+        }
+        s.array_end()
+    })
+    // Only nesting depth can fail, and this structure is two levels deep.
+    .expect("project list always encodes")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model() -> ModelResponse {
+        ModelResponse {
+            id: "8f1c0c2e-0000-4000-8000-000000000001".into(),
+            project_id: "8f1c0c2e-0000-4000-8000-000000000002".into(),
+            name: "Level 2 \"structural\" \\ model\nv2".into(),
+            created_at: "2026-12-02T09:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn model_round_trips_with_escapes() {
+        let m = model();
+        let json = m.to_json();
+        assert!(json.starts_with(r#"{"id":"#));
+        assert_eq!(ModelResponse::from_json(json.as_bytes()).unwrap(), m);
+    }
+
+    #[test]
+    fn model_field_order_matches_spec() {
+        let json = model().to_json();
+        let pos = |k: &str| json.find(&format!("\"{k}\"")).unwrap();
+        assert!(pos("id") < pos("project_id"));
+        assert!(pos("project_id") < pos("name"));
+        assert!(pos("name") < pos("created_at"));
+    }
+
+    #[test]
+    fn project_round_trips() {
+        let p = ProjectResponse {
+            id: "p1".into(),
+            name: "Hospital wing".into(),
+            created_at: "2026-12-02T09:00:00Z".into(),
+        };
+        assert_eq!(
+            ProjectResponse::from_json(p.to_json().as_bytes()).unwrap(),
+            p
+        );
+    }
+
+    #[test]
+    fn error_body_encodes() {
+        let e = ErrorResponse {
+            error: "not_found".into(),
+        };
+        assert_eq!(e.to_json(), r#"{"error":"not_found"}"#);
+    }
+
+    #[test]
+    fn rejects_missing_unknown_and_duplicate_fields() {
+        let missing = br#"{"id":"a","project_id":"b","name":"c"}"#;
+        assert!(ModelResponse::from_json(missing).is_err());
+
+        let unknown = br#"{"id":"a","project_id":"b","name":"c","created_at":"d","x":"e"}"#;
+        let err = ModelResponse::from_json(unknown).unwrap_err();
+        assert!(err.to_string().contains("unknown field `x`"));
+
+        let dup = br#"{"id":"a","id":"a","project_id":"b","name":"c","created_at":"d"}"#;
+        assert!(ModelResponse::from_json(dup).is_err());
+    }
+
+    #[test]
+    fn rejects_non_string_values_and_bad_json() {
+        assert!(ModelResponse::from_json(
+            br#"{"id":1,"project_id":"b","name":"c","created_at":"d"}"#
+        )
+        .is_err());
+        assert!(ModelResponse::from_json(b"not json").is_err());
+        assert!(ModelResponse::from_json(b"[]").is_err());
+    }
+}

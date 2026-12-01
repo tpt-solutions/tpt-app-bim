@@ -28,5 +28,7 @@ deny = [
 ]
 
 [sources]
+# tpt-construction engine crates (ADR-0007). Pinned by rev in Cargo.toml.
+allow-git = ["https://github.com/tpt-solutions/tpt-construction.git"]
 unknown-registry = "deny"
 unknown-git = "deny"

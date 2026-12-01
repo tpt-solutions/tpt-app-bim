@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Postgres adapter against a real database, with tenant isolation enforced by RLS.
+//!
+//! Runs only when `TPT_TEST_DATABASE_URL` is set. It points at a DISPOSABLE
+//! database: the test drops and recreates the `public` schema. Optional
+//! `TPT_TEST_APP_PASSWORD` is used for the app role if the server requires one.
+//!
+//! Example:
+//!   TPT_TEST_DATABASE_URL=postgres://postgres@127.0.0.1:5544/tpt_test cargo test -p tpt-app-bim-persist --test postgres
+
+use tokio_postgres::{Config, NoTls};
+use tpt_app_bim_persist::postgres::{pool, Db, DbError};
+
+const TENANT_A: &str = "00000000-0000-0000-0000-00000000000a";
+const TENANT_B: &str = "00000000-0000-0000-0000-00000000000b";
+const PROJECT: &str = "00000000-0000-0000-0000-000000000010";
+const MODEL: &str = "00000000-0000-0000-0000-000000000020";
+const APP_ROLE: &str = "tpt_app_test";
+
+const MIGRATIONS: &[&str] = &[
+    include_str!("../../../migrations/0001_projects.sql"),
+    include_str!("../../../migrations/0002_models.sql"),
+    include_str!("../../../migrations/0003_clash_checks.sql"),
+    include_str!("../../../migrations/0004_issues.sql"),
+    include_str!("../../../migrations/0005_row_level_security.sql"),
+];
+
+#[tokio::test]
+async fn adapter_isolates_tenants() {
+    let Ok(url) = std::env::var("TPT_TEST_DATABASE_URL") else {
+        eprintln!("skipping: TPT_TEST_DATABASE_URL not set");
+        return;
+    };
+    let admin_config: Config = url.parse().expect("valid TPT_TEST_DATABASE_URL");
+
+    reset_schema(&admin_config).await;
+
+    let mut app_config = admin_config.clone();
+    app_config.user(APP_ROLE);
+    if let Ok(pw) = std::env::var("TPT_TEST_APP_PASSWORD") {
+        app_config.password(pw);
+    }
+    let db = Db::new(pool(app_config, 4).expect("pool"));
+
+    // Tenant A creates a project and a model under it.
+    db.create_project(TENANT_A, PROJECT, "Hospital wing")
+        .await
+        .unwrap();
+    db.create_model(
+        TENANT_A,
+        MODEL,
+        PROJECT,
+        "Structure",
+        "models/a/structure.ifc",
+    )
+    .await
+    .unwrap();
+
+    // Projects are visible only to their own tenant.
+    let a_projects = db.list_projects(TENANT_A).await.unwrap();
+    assert_eq!(a_projects.len(), 1);
+    assert_eq!(a_projects[0].id, PROJECT);
+    assert_eq!(a_projects[0].name, "Hospital wing");
+    assert!(db.list_projects(TENANT_B).await.unwrap().is_empty());
+
+    // Models: A sees its model; B sees nothing and cannot read or write it.
+    let a_models = db.list_models(TENANT_A, PROJECT).await.unwrap();
+    assert_eq!(a_models.len(), 1);
+    assert_eq!(a_models[0].object_key, "models/a/structure.ifc");
+    assert!(db.list_models(TENANT_B, PROJECT).await.unwrap().is_empty());
+    assert!(db.get_model(TENANT_B, MODEL).await.unwrap().is_none());
+    assert!(db.get_model(TENANT_A, MODEL).await.unwrap().is_some());
+
+    let cross_write = db
+        .create_model(
+            TENANT_B,
+            "00000000-0000-0000-0000-000000000021",
+            PROJECT,
+            "x",
+            "k",
+        )
+        .await;
+    assert!(
+        matches!(cross_write, Err(DbError::Forbidden)),
+        "cross-tenant insert should be Forbidden, got {cross_write:?}"
+    );
+
+    // Duplicate ids surface as Conflict.
+    let dup = db.create_project(TENANT_A, PROJECT, "again").await;
+    assert!(matches!(dup, Err(DbError::Conflict)), "got {dup:?}");
+
+    // An empty tenant id sees nothing (NULLIF guards the cast).
+    assert!(db.list_projects("").await.unwrap().is_empty());
+}
+
+async fn reset_schema(config: &Config) {
+    let (client, connection) = config.connect(NoTls).await.expect("admin connection");
+    tokio::spawn(async move {
+        let _ = connection.await;
+    });
+
+    client
+        .batch_execute("DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;")
+        .await
+        .expect("reset schema");
+    for sql in MIGRATIONS {
+        client.batch_execute(sql).await.expect("apply migration");
+    }
+    client
+        .batch_execute(&format!(
+            "DO $$ BEGIN \
+               IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = '{APP_ROLE}') THEN \
+                 CREATE ROLE {APP_ROLE} LOGIN; \
+               END IF; \
+             END $$; \
+             GRANT USAGE ON SCHEMA public TO {APP_ROLE}; \
+             GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {APP_ROLE};"
+        ))
+        .await
+        .expect("create app role");
+}

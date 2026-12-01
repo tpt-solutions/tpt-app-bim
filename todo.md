@@ -2,86 +2,87 @@
 
 Source: `spec.txt` (Draft v2). Maintainer: TPT Solutions. License: MIT OR Apache-2.0.
 
-Legend: `[ ]` open · `[x]` done · `[?]` decision needed · `(wk N)` spec week range
+Legend: `[ ]` open · `[x]` done · `[?]` decision needed · `(wk N)` spec week range · `ADR-nnnn` see `docs/adr/`
 
 ---
 
-## Decisions Log (from clarifying questions)
+## Decisions Log
 
-- [x] TLS terminates at ingress/load balancer; Postgres and object storage reached over private network without in-process TLS
-- [x] Object storage: thin SigV4 client over HTTP (no AWS SDK, no MIT-licensed S3 crate unless verified)
-- [x] JWT: `jsonwebtoken` with `rust_crypto` feature (latest is 12.0.0, MIT; ring-free check pending in Phase 1)
-- [x] serde: banned in `deny.toml`; payloads use nanojson (ADR-0003)
-- [x] HTTP: hyper directly, not axum. axum 0.8 pulls Apache-only `sync_wrapper` (ADR-0004). **Deviates from spec §4; confirm.**
+Answered in the clarifying round:
+- [x] TLS terminates at ingress/load balancer; Postgres and object storage on a private network, no in-process TLS (ADR-0002)
+- [x] Object storage: thin SigV4 client over HTTP, no AWS SDK (`tpt-app-bim-persist::sigv4`, `object_store`)
+- [x] serde: may appear **transitively** (tpt-construction needs it); our code does not use it (ADR-0003)
 - [x] Frontend: SolidJS + WebGL2 (WebGPU deferred)
-- [x] Clash workers: separate workers via `tpt-swarm` (spec recommendation), pending existence check
-- [x] Multi-tenancy: Postgres row-level security
+- [x] Clash workers: separate workers via `tpt-swarm` (spec recommendation). `tpt-swarm` isn't in the sibling folders, so revisit in Phase 3
+- [x] Multi-tenancy: Postgres row-level security (migration 0005)
 - [x] WASM bundle: feature-gate `tpt-c-*` crates
 - [x] Phase structure: Phase 0 bootstrap + spec Phases 1–4
 - [x] Copyright: "Copyright (c) TPT Solutions" (no year, matching tpt-construction's LICENSE-MIT)
 
-Still open (not answered, see tasks below):
-- [?] Postgres host: RDS, Supabase, or self-hosted
-- [?] JWT issuer: Supabase Auth, own issuer, or external IdP; HS256 vs asymmetric
-- [?] `nanojson` derive: a proc-macro `derive` feature (`nanojson-derive`) conflicts with spec "no proc-macros" (ADR-0003)
-- [?] tpt-construction: found at sibling `../tpt-construction` (50 crates); not yet wired in as a dependency
-- [?] `tpt-swarm`: not found among sibling folders
-- [?] Where offline/edge sync (`rusqlite` + CRDT via `tpt-c-sync`) is scheduled; not in spec milestones
+Decided in the follow-up round (recommendations applied; reversible):
+- [x] HTTP: hyper directly, not axum. axum 0.8 pulls Apache-only `sync_wrapper` (ADR-0004). **Deviates from spec §4; author to confirm.**
+- [x] Postgres host: self-hosted on the private network, no TLS in-process (ADR-0005)
+- [x] JWT: HS256 shared secret, verified in-house on `hmac`/`sha2` with nanojson claims (ADR-0006). `jsonwebtoken` not used, because its claims API needs serde in our code
+- [x] nanojson: `derive` feature off; payload and claims impls are hand-written (ADR-0003)
+- [x] Object-store TLS: `https://` rejected in the client (ADR-0002)
+
+Still open:
+- [?] JWT issuer: Supabase Auth, own issuer, or external IdP. Needed before any token is issued, and it may force asymmetric keys (ADR-0006)
+- [x] tpt-construction consumed as a git dependency pinned to `65bdf5d` (published master), with `allow-git` in `deny.toml` (ADR-0007). Its sibling checkout has unpushed commits, so it is not used
+- [?] Engine commit `cbd84ed` in the sibling checkout is unpushed. Push it, or the pin stays at `65bdf5d`
+- [?] Neutral-model persistence: IFC is stored and summarized, but the neutral model is not stored yet. Storing it needs a serializer; serde/serde_json in our code is not decided (ADR-0003)
+- [?] Offline/edge sync (`rusqlite` + CRDT via `tpt-c-sync`): not scheduled in the spec's milestones
+- [?] MinIO for the integration test: no instance is available here yet
 
 ---
 
 ## Phase 0 — Bootstrap & License Gate (before any Rust code)
 
 ### 0.1 Verify upstream and dependencies
-- [x] tpt-construction at sibling `../tpt-construction`; events, sync, quantities crates exist there
-- [ ] [?] Decide how tpt-app-bim consumes tpt-construction crates (path vs git vs crates.io); not needed in Phase 0
-- [x] `tpt-swarm` not present in the sibling folders; clash-worker design needs revisiting (Phase 3)
-- [x] `nanojson` 0.6.0 is MIT; `derive` is a proc-macro feature (open decision, ADR-0003)
-- [x] `jsonwebtoken` 12.0.0 is MIT with a `rust_crypto` backend; ring-free check needs `cargo tree` once it's a dependency (Phase 1)
+- [x] tpt-construction at sibling `../tpt-construction` (GitHub origin); events, sync, quantities crates exist
+- [x] Finding: every tpt-c engine crate depends on serde, serde_json and uuid. Accepted under ADR-0003
+- [x] `tpt-swarm` not present in the sibling folders
+- [x] `nanojson` 0.6.0 is MIT; derive is a proc-macro feature, now off
+- [x] `jsonwebtoken` 12.0.0 is MIT, but not used (see Decisions Log)
 - [x] rustls default backend is `aws-lc-rs`, which the policy doesn't allow; no HTTPS client is in the tree (ADR-0002)
-- [ ] Verify `tokio-postgres` builds with no TLS feature (Phase 1, when added)
+- [x] `tokio-postgres` has no TLS by default. Its default `runtime` feature enables `tokio/time` transitively
 - [x] axum rejected: depends on Apache-2.0-only `sync_wrapper`; hyper used instead (ADR-0004)
 
 ### 0.2 Repository bootstrap
-- [x] Git repo initialized on `master`, initial commit `64c7d01`
+- [x] Git repo initialized on `master`, commit `64c7d01`
 - [x] Root `Cargo.toml` workspace with members from spec §3
 - [x] `LICENSE-MIT` and `LICENSE-APACHE` at root (copied from tpt-construction)
 - [x] `README.md` stating MIT OR Apache-2.0 and TPT Solutions
-- [x] `.gitignore` (Rust, Node, WASM build output)
+- [x] `.gitignore` (Rust, Node, WASM build output, secrets)
 - [x] `.gitattributes` forcing LF (tpt-construction notes CRLF breaks `cargo fmt --check`)
 - [x] `rustfmt.toml` and `clippy.toml` (MSRV 1.82, matching tpt-construction)
-- [x] `docs/adr/` and `docs/api/` directories
-- [x] ADR-0001: dual-license policy and no-Apache-only-deps rule
-- [x] ADR-0002: TLS termination strategy
-- [x] ADR-0003: serde/proc-macro policy (nanojson payloads)
-- [x] ADR-0004: HTTP stack is hyper, not axum
+- [x] `docs/adr/` and `docs/api/`
+- [x] ADR-0001 dual license and dependency policy
+- [x] ADR-0002 TLS termination at ingress
+- [x] ADR-0003 serde and proc-macro policy (revised)
+- [x] ADR-0004 HTTP stack is hyper, not axum
+- [x] ADR-0005 Postgres self-hosted on private network
+- [x] ADR-0006 JWT HS256 in Phase 1
 
 ### 0.3 License and policy gate
-- [x] `deny.toml` per spec §5, adapted to cargo-deny 0.20: `unmaintained`/`vulnerability` keys removed (no longer valid); `serde`, `serde_json`, `sqlx` added to bans
-- [x] `cargo deny check` green on the workspace (advisories, bans, licenses, sources)
-- [x] Verification checklist (spec §13): `openssl` absent from tree
-- [x] Verification checklist: `webpki-roots` absent from tree
-- [x] Verification checklist: `ring` absent from tree
-- [x] `serde` and `sync_wrapper` absent from tree
+- [x] `deny.toml` per spec §5, adapted to cargo-deny 0.20: `unmaintained` and `vulnerability` keys removed (no longer valid). Bans: openssl, openssl-sys, webpki-roots, ring, sqlx. serde is not banned (ADR-0003)
+- [x] `cargo deny check` green (advisories, bans, licenses, sources)
+- [x] Spec §13 checks: `openssl`, `webpki-roots`, `ring`, `sync_wrapper`, and `serde` absent from the tree
 - [ ] Manually verify license of every new dependency on crates.io (process doc, ongoing)
 
 ### 0.4 Scripts and CI
 - [x] `scripts/check-spdx-headers.sh`
 - [x] `scripts/check-workspace-members.sh` (covers `crates/` and `apps/`)
+- [x] `scripts/check-migrations.sh` (applies `migrations/` and `tests/sql/` to a disposable DB; Phase 1)
 - [x] `.github/workflows/ci.yml` per spec §11, with the cargo-deny action
-- [x] CI gate: `cargo fmt --all --check` (passes locally)
-- [x] CI gate: `cargo clippy --all-targets --all-features -- -D warnings` (passes locally)
-- [x] CI gate: `cargo test --workspace --all-features` (passes locally)
-- [x] CI gate: `cargo doc --workspace --no-deps` (passes locally)
-- [x] CI gate: `cargo deny check` (passes locally)
-- [x] CI gate: SPDX and workspace-member scripts (pass locally)
+- [x] All CI gates pass locally: fmt, clippy `-D warnings`, test, doc, deny, scripts
 - [ ] CI green on GitHub (not yet pushed)
+- [x] CI `database` job: Postgres 16 service container, runs `check-migrations.sh`, then the database-backed tests. Written, **not yet run on GitHub**
 
 ### 0.5 Skeleton crates
 - [x] `tpt-app-bim-api` with `GET /health` on hyper (tokio rt/net/sync/macros only), 404 for unknown paths
-- [x] `tpt-app-bim-server` binary wiring the API (`TPT_BIND`, default `0.0.0.0:8080`); smoke-tested with curl
-- [x] Unit tests for health and 404 routes (3 tests in the api crate)
-- [x] Stub crates `tpt-app-bim-sync`, `-persist`, `-auth`, `-wasm` (empty, implemented in later phases)
+- [x] `tpt-app-bim-server` binary (`TPT_BIND`, default `0.0.0.0:8080`); smoke-tested with curl
+- [x] Stub crates `tpt-app-bim-sync` and `tpt-app-bim-wasm` (implemented in later phases)
 
 ---
 
@@ -90,56 +91,57 @@ Still open (not answered, see tasks below):
 Deliverable: workspace scaffolded, `tpt-app-bim-api` serves IFC upload + list, Postgres schema live, JWT auth, CI green with `cargo deny`.
 
 ### 1.1 Persistence
-- [ ] [?] Choose Postgres host (RDS / Supabase / self-hosted)
-- [x] Migration tooling: plain SQL in `migrations/`, applied by `scripts/check-migrations.sh` (no sqlx; no runner yet)
-- [x] Migration 0001: `projects` table (spec §8)
-- [x] Migration 0002: `models` table (spec §8)
-- [x] Migration 0003: `clash_checks` table (spec §8), status CHECK constraint
-- [x] Migration 0004: `issues` table (spec §8), status CHECK constraint
-- [x] Row-level security for tenant isolation (migration 0005, spec §14); tenant set via `app.tenant_id`
-- [x] SQL checks in `tests/sql/rls.sql`: unset tenant sees nothing, cross-tenant read and write blocked, status CHECKs enforced. Run as a non-superuser role; passes on Postgres 18.1
-- [ ] Application must connect as a non-superuser, non-BYPASSRLS role (document in ADR, enforce in deploy config)
-- [ ] `tpt-app-bim-persist` crate: `tokio-postgres` adapter, no TLS feature
-- [ ] `deadpool` pooling for Postgres
-- [ ] Persistence integration tests from Rust (SQL checks already run; Rust adapter tests pending the adapter)
-- [ ] `rusqlite` adapter stub (edge schema mirrors Postgres; full impl in later phase)
+- [x] Migration tooling: plain SQL in `migrations/`, applied by `scripts/check-migrations.sh` (no sqlx, no runner yet)
+- [x] Migrations 0001–0004: `projects`, `models`, `clash_checks`, `issues` (spec §8). Status CHECK constraints
+- [x] Migration 0005: row-level security, tenant set via `app.tenant_id`, applies to child tables through `projects`
+- [x] SQL checks in `tests/sql/rls.sql`, run as a non-superuser role. Pass on Postgres 18.1
+- [x] `tpt-app-bim-persist::postgres`: tokio-postgres + deadpool-postgres, no TLS. Every op sets the tenant inside a transaction
+- [x] Adapter integration test (`tests/postgres.rs`) against real Postgres: tenant isolation, cross-tenant write `Forbidden`, duplicate `Conflict`, empty tenant sees nothing. Runs when `TPT_TEST_DATABASE_URL` is set; drops the `public` schema, so use a disposable DB
+- [ ] Deploy config: the app connects as a non-superuser, non-BYPASSRLS role (ADR-0005 states the rule; enforce in Kubernetes manifests)
+- [ ] `rusqlite` adapter stub (edge schema mirrors Postgres; full impl in a later phase)
 
 ### 1.2 Object storage
-- [x] SigV4 request signing in `tpt-app-bim-persist::sigv4` (pure, no clock; deps `hmac` 0.12 and `sha2` 0.10, both MIT OR Apache-2.0)
-- [x] Signer verified against the AWS documented "GET Object" signature; secrets redacted in `Debug`
-- [x] `ObjectStore` HTTP client on hyper (`tpt-app-bim-persist::object_store`): path-style `/bucket/key`, signed, body-hashed
-- [x] Endpoint set by config (`http://host[:port]`); `https://` rejected because TLS terminates at ingress (ADR-0002). AWS S3 endpoints need TLS, so they stay blocked until ingress routing is in place
-- [x] Put, get, delete; 404 maps to `NotFound`; other statuses map to `Status`
-- [x] Loopback integration test against an in-memory fake that verifies signature and payload hash (4 tests)
-- [ ] Integration test against a real MinIO (needs a MinIO instance; not available locally yet)
-- [ ] Key encoding and listing (list not yet needed)
+- [x] SigV4 signing (`sigv4`): pure, no clock. Verified against the AWS documented "GET Object" signature
+- [x] `ObjectStore` HTTP client on hyper: path-style `/bucket/key`, signed, body hashed, `http://` only
+- [x] Put, get, delete. 404 maps to `NotFound`; others to `Status`
+- [x] Loopback integration test against an in-memory fake that checks the signature and payload hash (4 tests)
+- [ ] Integration test against a real MinIO (no instance available yet)
+- [ ] Key listing (not needed yet)
 
 ### 1.3 Auth
-- [ ] [?] Choose token issuer (Supabase Auth / own / external IdP)
-- [ ] [?] Choose signing algorithm (HS256 vs asymmetric)
-- [ ] `tpt-app-bim-auth` crate with `jsonwebtoken` 12 (`rust_crypto`); ring-free check via `cargo deny`
-- [ ] Token validation as a hyper service layer (no axum)
-- [ ] Tenant claim extraction and enforcement
-- [ ] Project-scoped authorization checks
-- [ ] Auth unit tests (valid, expired, wrong tenant, malformed)
+- [x] [?→decided] Signing algorithm: HS256 (ADR-0006)
+- [ ] [?] Token issuer (Supabase Auth / own / external IdP) — open
+- [x] `tpt-app-bim-auth`: HS256 verifier, `hmac`/`sha2`, nanojson claims. Rejects `none` and any non-HS256 `alg`. Signature checked in constant time (`verify_slice`). Checks `exp`, required `sub` and `tenant_id`, and optional issuer
+- [x] Verified against the jwt.io reference signature, plus 11 more tests (wrong secret, tampering, expiry, missing claims, issuer, malformed input, base64url, redaction)
+- [x] Size limit: tokens over 8 KiB are rejected before decoding
+- [x] Verification wired into the handlers: bearer token, tenant taken from the claims, non-UUID tenant refused
+- [x] Project-scoped authorization: RLS in Postgres, and foreign projects return 404 (tested end to end)
 
 ### 1.4 Payloads
-- [ ] [?] Confirm `nanojson` derive mechanism
-- [ ] `ModelResponse` and other response types serialized via nanojson
-- [ ] Confirm serde absent from the tree (`cargo deny` bans it)
+- [x] nanojson payloads with hand-written impls (no derive): `ModelResponse`, `ProjectResponse`, `ErrorResponse`
+- [x] Strict parsing: unknown fields, duplicate fields and missing fields rejected. Round-trip tests include escapes
+- [x] Serde absent from our code (ADR-0003)
 
 ### 1.5 HTTP API (Phase 1 subset)
-- [ ] `POST /api/v1/projects/:pid/models` — IFC upload to object storage, metadata to Postgres
-- [ ] `GET /api/v1/projects/:pid/models` — list models
-- [ ] `GET /api/v1/projects/:pid/models/:mid` — model metadata
-- [ ] Projects endpoints needed to own models (create/list)
-- [ ] Error model and consistent status codes
-- [ ] API docs in `docs/api/`
+- [x] `POST /api/v1/projects/:pid/models`: validates the IFC with tpt-c-ifc, stores the file in object storage, records metadata in Postgres. Rolls back the blob if the insert is refused
+- [x] `GET /api/v1/projects/:pid/models`: list models (tenant-scoped)
+- [x] `GET /api/v1/projects/:pid/models/:mid`: model metadata (tenant-scoped)
+- [x] Upload cap (256 MiB default), 413 above it; 422 for invalid IFC; 400 for malformed ids; 401 for bad tokens with no reason given
+- [x] Error model: `ErrorResponse` with fixed codes
+- [x] Handler tests against in-memory ports (12) and a full-stack test: real Postgres + signed loopback S3 + IFC + JWT (1)
+- [x] Projects endpoints: `POST /api/v1/projects` (strict body, name 1 to 200 chars), `GET /api/v1/projects`, `GET /api/v1/projects/{pid}`. Tenant-scoped, tested with fakes and over real Postgres
+- [ ] Neutral-model persistence (see Decisions Log)
+- [x] API reference in `docs/api/README.md`: auth, error table, every route
+- [ ] Orphaned-blob sweep: a failed rollback is now logged with the key (stderr), but nothing removes it yet
 
 ### 1.6 Packaging and deploy
-- [ ] Dockerfile for `tpt-app-bim-server` (stateless image)
-- [ ] Kubernetes manifests: Deployment, Service, ConfigMap, Secret
-- [ ] Migrations run step (job or init)
+- [x] Server configuration from the environment (`apps/tpt-app-bim-server/src/config.rs`). Services are all-or-nothing and the secret length is checked. Secrets redacted in `Debug`
+- [x] Server wiring: `services.rs` glues the api ports to the persist adapters; the server runs with or without services
+- [x] Dockerfile for `tpt-app-bim-server` (multi-stage, non-root). **Not built: no Docker daemon was available**
+- [x] `.dockerignore`
+- [x] Kubernetes manifests in `deploy/k8s/`: ConfigMap, Secret (placeholders only), Deployment (non-root, read-only root FS, health probes), Service. **Not validated against a cluster**
+- [ ] Migration runner: records applied versions and runs as a Job before rollout. `check-migrations.sh` is a test tool, not a runner
+- [ ] Kubernetes: a Job or network policy that makes the app role the only DB client
 
 ---
 
@@ -179,7 +181,7 @@ Deliverable: clash job queue, BCF issue UI, WebSocket sync, e2e clash→issue→
 ### 3.1 Clash detection
 - [ ] Clash job API: `POST`, `GET` list, `GET` status/results under `/clash-checks`
 - [ ] Job lifecycle: pending → running → completed | failed (spec §8)
-- [ ] Worker design per Decisions Log (separate workers via `tpt-swarm`)
+- [ ] Worker design: separate workers via `tpt-swarm`. Confirm the crate exists first
 - [ ] Result storage in object store (`result_key`)
 - [ ] Clash visualization in viewer
 
@@ -233,4 +235,4 @@ Deliverable: perf for large models, security audit, docs, beta release.
 - [ ] Every new dependency: license verified manually on crates.io and passes `cargo deny`
 - [ ] Every new crate: SPDX header present (checked by script)
 - [ ] Every crate added to workspace: workspace-member check passes
-- [ ] No Apache-2.0-only dependencies anywhere in transitive tree
+- [ ] No Apache-2.0-only dependencies anywhere in the transitive tree

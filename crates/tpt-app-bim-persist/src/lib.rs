@@ -3,8 +3,9 @@
 //!
 //! - [`sigv4`]: request signing for S3-compatible object storage.
 //! - [`object_store`]: put/get/delete client built on the signer.
+//! - [`postgres`]: tenant-scoped projects and models over deadpool + tokio-postgres (no TLS).
 //!
-//! The Postgres adapter follows once the host is chosen (todo.md, decision needed).
 
 pub mod object_store;
+pub mod postgres;
 pub mod sigv4;

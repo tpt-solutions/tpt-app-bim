@@ -1,0 +1,97 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Kubernetes manifests for tpt-app-bim-server (spec §10). Stateless Deployment,
+# Service, ConfigMap and Secret. Not yet applied anywhere; not validated against a cluster.
+#
+# The Secret below holds placeholders only. Create the real one out of band, e.g.
+#   kubectl create secret generic tpt-app-bim-secrets --from-literal=...
+# Never commit real values.
+#
+# Not included yet: a migration runner Job. The migrations in migrations/ are plain
+# SQL with no version tracking. A runner that records applied versions is still to be built (todo.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: tpt-app-bim-config
+data:
+  TPT_BIND: "0.0.0.0:8080"
+  TPT_DATABASE_POOL: "8"
+  TPT_S3_ENDPOINT: "http://minio.storage.svc.cluster.local:9000"
+  TPT_S3_REGION: "us-east-1"
+  TPT_S3_BUCKET: "models"
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: tpt-app-bim-secrets
+type: Opaque
+stringData:
+  TPT_DATABASE_URL: "postgres://tpt_app@postgres.data.svc.cluster.local:5432/tpt"
+  TPT_S3_ACCESS_KEY: "REPLACE_ME"
+  TPT_S3_SECRET_KEY: "REPLACE_ME"
+  TPT_JWT_SECRET: "REPLACE_ME_WITH_AT_LEAST_32_RANDOM_BYTES"
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: tpt-app-bim-server
+  labels:
+    app: tpt-app-bim-server
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: tpt-app-bim-server
+  template:
+    metadata:
+      labels:
+        app: tpt-app-bim-server
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: server
+          image: ghcr.io/tpt-solutions/tpt-app-bim-server:REPLACE_TAG
+          ports:
+            - containerPort: 8080
+              name: http
+          envFrom:
+            - configMapRef:
+                name: tpt-app-bim-config
+            - secretRef:
+                name: tpt-app-bim-secrets
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "256Mi"
+            limits:
+              memory: "1Gi"
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: tpt-app-bim-server
+spec:
+  selector:
+    app: tpt-app-bim-server
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

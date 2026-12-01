@@ -28,10 +28,23 @@ tokio = { version = "1", default-features = false, features = ["rt", "net", "syn
 hyper = { version = "1", default-features = false, features = ["http1", "client", "server"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 http = "1"
+http-body = "1"
 http-body-util = "0.1"
 bytes = "1"
-# Object-storage request signing (SigV4). MIT OR Apache-2.0.
+# Object-storage request signing (SigV4) and JWT verification. MIT OR Apache-2.0.
 hmac = "0.12"
 sha2 = "0.10"
+# Payloads and claims. Derive macros are off (spec: no proc-macros); impls are hand-written.
+nanojson = { version = "0.6", default-features = false, features = ["std"] }
 
 tpt-app-bim-api = { path = "crates/tpt-app-bim-api", version = "0.1.0" }
+tpt-app-bim-auth = { path = "crates/tpt-app-bim-auth", version = "0.1.0" }
+# Postgres adapter (no TLS feature; see ADR-0002 and ADR-0005).
+tokio-postgres = { version = "0.7", default-features = true }
+deadpool-postgres = "0.14"
+
+# tpt-construction engine crates, pinned to the published commit (origin/master 65bdf5d).
+# Local checkout ../tpt-construction is ahead of origin with unpushed work; do not use its path.
+tpt-c-ifc = { git = "https://github.com/tpt-solutions/tpt-construction.git", rev = "65bdf5d551485dff16602f5464d5c8cb9efc9928", version = "0.1.0" }
+tpt-c-ids = { git = "https://github.com/tpt-solutions/tpt-construction.git", rev = "65bdf5d551485dff16602f5464d5c8cb9efc9928", version = "0.1.0" }
+tpt-app-bim-persist = { path = "crates/tpt-app-bim-persist", version = "0.1.0" }

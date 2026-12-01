@@ -1,6 +1,6 @@
 # ADR-0004: HTTP stack is hyper directly, not axum
 
-Status: Accepted (deviates from spec §4)
+Status: Accepted (deviates from spec §4; author to confirm)
 
 ## Context
 Spec §4 names axum for HTTP. axum 0.8 depends unconditionally on

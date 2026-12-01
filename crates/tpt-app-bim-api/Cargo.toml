@@ -12,7 +12,11 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 http.workspace = true
+http-body.workspace = true
 http-body-util.workspace = true
+nanojson.workspace = true
+tpt-app-bim-auth.workspace = true
+tpt-c-ifc.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

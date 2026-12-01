@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "tpt-app-bim-auth"
-description = "tpt-app-bim auth crate (scaffold; implemented in a later phase)"
+description = "JWT (HS256) validation for tpt-app-bim"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,3 +10,6 @@ authors.workspace = true
 publish.workspace = true
 
 [dependencies]
+hmac.workspace = true
+nanojson.workspace = true
+sha2.workspace = true

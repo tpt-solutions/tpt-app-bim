@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: MIT OR Apache-2.0
+//! Glue between the api ports and the persist adapters. It lives here, not in
+//! the api or persist crates, so neither depends on the other (spec §6).
+
+use std::{
+    error::Error,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use bytes::Bytes;
+use tpt_app_bim_api::{
+    store::{
+        BlobError, BlobStore, ModelRecord, ModelRepo, NewModel, ProjectRecord, ProjectRepo,
+        RepoError,
+    },
+    Services,
+};
+use tpt_app_bim_auth::Validator;
+use tpt_app_bim_persist::{
+    object_store::{ObjectStore, ObjectStoreConfig},
+    postgres::{pool, Db, DbError, ModelRow, ProjectRow},
+    sigv4::Credentials,
+};
+
+use crate::config::ServiceConfig;
+
+pub struct AppServices {
+    validator: Validator,
+    blobs: S3Blobs,
+    pg: PgAdapter,
+}
+
+pub struct S3Blobs {
+    store: ObjectStore,
+    bucket: String,
+}
+
+/// One Postgres adapter serves both the project and model ports.
+pub struct PgAdapter {
+    db: Db,
+}
+
+/// Build the services from validated configuration. Pools and clients connect lazily.
+pub fn build(cfg: &ServiceConfig) -> Result<AppServices, Box<dyn Error>> {
+    let pg: tokio_postgres::Config = cfg.database_url.parse()?;
+    let pool = pool(pg, cfg.pool_size)?;
+    let store = ObjectStore::new(ObjectStoreConfig {
+        endpoint: cfg.s3_endpoint.clone(),
+        region: cfg.s3_region.clone(),
+        credentials: Credentials::new(cfg.s3_access_key.clone(), cfg.s3_secret_key.clone()),
+    })?;
+    Ok(AppServices {
+        validator: Validator::new(&cfg.jwt_secret),
+        blobs: S3Blobs {
+            store,
+            bucket: cfg.s3_bucket.clone(),
+        },
+        pg: PgAdapter { db: Db::new(pool) },
+    })
+}
+
+impl BlobStore for S3Blobs {
+    async fn put(&self, key: &str, body: Bytes) -> Result<(), BlobError> {
+        self.store
+            .put(&self.bucket, key, body)
+            .await
+            .map_err(|e| BlobError(e.to_string()))
+    }
+
+    async fn delete(&self, key: &str) -> Result<(), BlobError> {
+        self.store
+            .delete(&self.bucket, key)
+            .await
+            .map_err(|e| BlobError(e.to_string()))
+    }
+}
+
+impl ProjectRepo for PgAdapter {
+    async fn insert(&self, tenant: &str, id: &str, name: &str) -> Result<ProjectRecord, RepoError> {
+        self.db
+            .create_project(tenant, id, name)
+            .await
+            .map(project_record)
+            .map_err(to_repo_error)
+    }
+
+    async fn get(&self, tenant: &str, id: &str) -> Result<Option<ProjectRecord>, RepoError> {
+        self.db
+            .get_project(tenant, id)
+            .await
+            .map(|row| row.map(project_record))
+            .map_err(to_repo_error)
+    }
+
+    async fn list(&self, tenant: &str) -> Result<Vec<ProjectRecord>, RepoError> {
+        self.db
+            .list_projects(tenant)
+            .await
+            .map(|rows| rows.into_iter().map(project_record).collect())
+            .map_err(to_repo_error)
+    }
+}
+
+impl ModelRepo for PgAdapter {
+    async fn insert(&self, tenant: &str, m: &NewModel) -> Result<ModelRecord, RepoError> {
+        self.db
+            .create_model(tenant, &m.id, &m.project_id, &m.name, &m.object_key)
+            .await
+            .map(model_record)
+            .map_err(to_repo_error)
+    }
+
+    async fn get(&self, tenant: &str, model_id: &str) -> Result<Option<ModelRecord>, RepoError> {
+        self.db
+            .get_model(tenant, model_id)
+            .await
+            .map(|row| row.map(model_record))
+            .map_err(to_repo_error)
+    }
+
+    async fn list(&self, tenant: &str, project_id: &str) -> Result<Vec<ModelRecord>, RepoError> {
+        self.db
+            .list_models(tenant, project_id)
+            .await
+            .map(|rows| rows.into_iter().map(model_record).collect())
+            .map_err(to_repo_error)
+    }
+}
+
+impl Services for AppServices {
+    type Blobs = S3Blobs;
+    type Models = PgAdapter;
+    type Projects = PgAdapter;
+
+    fn validator(&self) -> &Validator {
+        &self.validator
+    }
+    fn blobs(&self) -> &S3Blobs {
+        &self.blobs
+    }
+    fn models(&self) -> &PgAdapter {
+        &self.pg
+    }
+    fn projects(&self) -> &PgAdapter {
+        &self.pg
+    }
+    fn new_id(&self) -> String {
+        tpt_c_ids::IdFactory::uuid7().to_string()
+    }
+    fn now_unix(&self) -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+    }
+}
+
+fn project_record(r: ProjectRow) -> ProjectRecord {
+    ProjectRecord {
+        id: r.id,
+        name: r.name,
+        created_at: r.created_at,
+    }
+}
+
+fn model_record(r: ModelRow) -> ModelRecord {
+    ModelRecord {
+        id: r.id,
+        project_id: r.project_id,
+        name: r.name,
+        object_key: r.object_key,
+        created_at: r.created_at,
+    }
+}
+
+fn to_repo_error(e: DbError) -> RepoError {
+    match e {
+        DbError::Forbidden => RepoError::NotVisible,
+        DbError::Conflict => RepoError::Conflict,
+        other => RepoError::Backend(other.to_string()),
+    }
+}

@@ -18,3 +18,5 @@ http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 tokio.workspace = true
+tokio-postgres.workspace = true
+deadpool-postgres.workspace = true

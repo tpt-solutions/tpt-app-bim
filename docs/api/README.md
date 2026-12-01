@@ -1,4 +1,82 @@
-# API reference
+# API reference (Phase 1)
 
-Phase 0 exposes `GET /health` only, returning `{"status":"ok"}`.
-The full endpoint set is in spec.txt §7; reference docs land in Phase 1.
+Base path: `/api/v1`. Bodies are JSON unless noted. All JSON is parsed strictly: unknown fields and duplicate fields are rejected.
+
+## Authentication
+
+Every route under `/api/v1` needs `Authorization: Bearer <token>`. The token is an HS256 JWT with these claims:
+
+| claim       | required | meaning                                          |
+|-------------|----------|--------------------------------------------------|
+| `sub`       | yes      | user id                                          |
+| `tenant_id` | yes      | tenant UUID; every query is scoped to it         |
+| `exp`       | yes      | expiry, Unix seconds                             |
+| `iss`       | if configured | must match the server's issuer             |
+
+Tokens are refused with `401 {"error":"unauthorized"}`, and the response never says why.
+
+## Errors
+
+Non-2xx responses have the body `{"error":"<code>"}`. Some add `"detail"`.
+
+| status | code              | when                                                        |
+|--------|-------------------|-------------------------------------------------------------|
+| 400    | `bad_id`          | a path id is not a UUID                                     |
+| 400    | `invalid_body`    | project JSON is malformed or has the wrong fields           |
+| 400    | `bad_body`        | the request body could not be read                          |
+| 401    | `unauthorized`    | missing, invalid or expired token                           |
+| 404    | `not_found`       | unknown route, or the resource is missing **or belongs to another tenant** |
+| 405    | `method_not_allowed` | `/health` with a method other than GET                   |
+| 409    | `conflict`        | the id already exists                                       |
+| 413    | `too_large`       | upload over the cap (default 256 MiB) or JSON over 64 KiB   |
+| 422    | `invalid_ifc`     | upload is not a valid IFC file (`detail` says why)          |
+| 422    | `invalid_name`    | project name is empty or over 200 characters                |
+| 500    | `internal`        | server fault; details are logged, not returned              |
+| 503    | `not_configured`  | the server runs without database, storage or JWT config     |
+
+A 404 for another tenant's resource is deliberate: it does not reveal that the id exists.
+
+## Health
+
+### `GET /health`
+Public. Returns `200 {"status":"ok"}`.
+
+## Projects
+
+### `POST /api/v1/projects`
+Body: `{"name": "Hospital wing"}`. The name is trimmed and must be 1 to 200 characters.
+
+Returns `201`:
+```json
+{"id":"0190...","name":"Hospital wing","created_at":"2026-12-02 09:00:00+00"}
+```
+
+### `GET /api/v1/projects`
+Returns `200` with an array of the caller's projects, oldest first.
+
+### `GET /api/v1/projects/{pid}`
+Returns `200` with one project, or `404`.
+
+## Models
+
+### `POST /api/v1/projects/{pid}/models`
+Body: the raw IFC file (STEP, UTF-8). The server checks it parses, stores it in object storage, and records it.
+The model is named after the IFC `IfcProject`.
+
+Returns `201`:
+```json
+{"id":"0190...","project_id":"...","name":"Riverside Office Building","created_at":"..."}
+```
+
+Errors: `413`, `422 invalid_ifc`, `404` (unknown project, or another tenant's project).
+
+### `GET /api/v1/projects/{pid}/models`
+Returns `200` with the project's models, oldest first. Another tenant gets `[]`.
+
+### `GET /api/v1/projects/{pid}/models/{mid}`
+Returns `200` with one model, or `404`.
+
+## Not yet available
+
+- The IFC geometry and the neutral model are not returned by any endpoint yet.
+- glTF export, clash checks, BCF issues and WebSocket sync are in later phases (todo.md).

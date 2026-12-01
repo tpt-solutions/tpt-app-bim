@@ -15,8 +15,16 @@ path = "src/main.rs"
 
 [dependencies]
 bytes.workspace = true
+http.workspace = true
 http-body-util.workspace = true
 hyper.workspace = true
 hyper-util.workspace = true
 tokio.workspace = true
+tokio-postgres.workspace = true
 tpt-app-bim-api.workspace = true
+tpt-app-bim-auth.workspace = true
+tpt-app-bim-persist.workspace = true
+tpt-c-ids.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true
