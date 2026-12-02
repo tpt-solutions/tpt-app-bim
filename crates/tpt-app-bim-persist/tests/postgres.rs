@@ -106,6 +106,7 @@ async fn adapter_isolates_tenants() {
                 assigned_to: None,
                 description: Some("Two columns overlap."),
                 bcf_guid: Some("topic-1"),
+                viewpoint: None,
             },
         )
         .await
@@ -129,6 +130,7 @@ async fn adapter_isolates_tenants() {
                 assigned_to: None,
                 description: None,
                 bcf_guid: Some("topic-1"),
+                viewpoint: None,
             },
         )
         .await;
@@ -182,6 +184,7 @@ async fn adapter_isolates_tenants() {
         assigned_to: None,
         description: None,
         bcf_guid: Some(guid),
+        viewpoint: None,
     };
     let refused = db
         .create_issues(
@@ -247,6 +250,86 @@ async fn adapter_isolates_tenants() {
         .is_none());
     assert_eq!(db.list_clashes(TENANT_A, PROJECT).await.unwrap().len(), 1);
     assert!(db.list_clashes(TENANT_B, PROJECT).await.unwrap().is_empty());
+
+    // Recovery (ADR-0013): unfinished checks of any tenant, and no finished ones.
+    const RECOVERY_CLASH: &str = "00000000-0000-0000-0000-0000000000c1";
+    db.create_clash(TENANT_A, RECOVERY_CLASH, PROJECT, MODEL, MODEL, 0.0)
+        .await
+        .unwrap();
+    let unfinished = db.unfinished_clashes().await.unwrap();
+    assert!(
+        unfinished.iter().any(|u| u.clash_id == RECOVERY_CLASH
+            && u.tenant_id == TENANT_A
+            && u.project_id == PROJECT),
+        "{unfinished:?}"
+    );
+    db.set_clash_status(TENANT_A, RECOVERY_CLASH, "completed", Some("k.json"), None)
+        .await
+        .unwrap();
+    assert!(!db
+        .unfinished_clashes()
+        .await
+        .unwrap()
+        .iter()
+        .any(|u| u.clash_id == RECOVERY_CLASH));
+
+    // Clash approvals (ADR-0016): record, replace, list, withdraw, tenant scoped.
+    const EL_A: &str = "00000000-0000-0000-0000-0000000000d1";
+    const EL_B: &str = "00000000-0000-0000-0000-0000000000d2";
+    const APPROVER: &str = "00000000-0000-0000-0000-0000000000e1";
+    let (first, inserted) = db
+        .upsert_approval(TENANT_A, PROJECT, EL_A, EL_B, Some("by design"), APPROVER)
+        .await
+        .unwrap();
+    assert!(inserted, "first approval is new");
+    assert_eq!(first.reason.as_deref(), Some("by design"));
+    let (second, inserted) = db
+        .upsert_approval(TENANT_A, PROJECT, EL_A, EL_B, Some("checked"), APPROVER)
+        .await
+        .unwrap();
+    assert!(!inserted, "a second write replaces the reason");
+    assert_eq!(second.reason.as_deref(), Some("checked"));
+    assert_eq!(db.list_approvals(TENANT_A, PROJECT).await.unwrap().len(), 1);
+    assert!(db
+        .list_approvals(TENANT_B, PROJECT)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(!db
+        .delete_approval(TENANT_B, PROJECT, EL_A, EL_B)
+        .await
+        .unwrap());
+    assert!(db
+        .delete_approval(TENANT_A, PROJECT, EL_A, EL_B)
+        .await
+        .unwrap());
+    assert!(!db
+        .delete_approval(TENANT_A, PROJECT, EL_A, EL_B)
+        .await
+        .unwrap());
+
+    // An issue keeps its viewpoint text (ADR-0017, migration 0011).
+    let viewed = db
+        .create_issue(
+            TENANT_A,
+            &NewIssueRow {
+                id: "00000000-0000-4000-8000-000000000f01",
+                project_id: PROJECT,
+                title: "from the view",
+                status: "open",
+                created_by: APPROVER,
+                assigned_to: None,
+                description: None,
+                bcf_guid: None,
+                viewpoint: Some(r#"{"camera":null,"section_height":2.5,"selected":[]}"#),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        viewed.viewpoint.as_deref(),
+        Some(r#"{"camera":null,"section_height":2.5,"selected":[]}"#)
+    );
 }
 
 async fn reset_schema(config: &Config) {
@@ -270,7 +353,7 @@ async fn reset_schema(config: &Config) {
                END IF; \
              END $$; \
              GRANT USAGE ON SCHEMA public TO {APP_ROLE}; \
-             GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {APP_ROLE};"
+             GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {APP_ROLE}; \n             GRANT EXECUTE ON FUNCTION recover_unfinished_clash_checks() TO {APP_ROLE};"
         ))
         .await
         .expect("create app role");

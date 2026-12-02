@@ -36,9 +36,12 @@ pub const ISSUE_STATUSES: &[&str] = &["open", "in_progress", "resolved", "closed
 /// Longest issue title accepted, in characters.
 pub const MAX_ISSUE_TITLE_CHARS: usize = 200;
 
+use crate::analysis::{self, AnalysisError};
 use crate::clash;
-use crate::payload::{clashes_to_json, ClashCreate, ClashResponse};
-use crate::store::{ClashRecord, ClashRepo};
+use crate::clash_queue::{ClashJob, ClashQueue};
+use crate::gltf::GltfCache;
+use crate::payload::{clashes_to_json, ClashCreate, ClashResponse, Viewpoint};
+use crate::store::{ApprovalRepo, ClashApproval, ClashRecord, ClashRepo, UnfinishedClash};
 
 /// Largest clash tolerance accepted, in metres.
 pub const MAX_CLASH_TOLERANCE_M: f64 = 1.0;
@@ -61,6 +64,7 @@ pub trait Services: Send + Sync {
     type Projects: ProjectRepo;
     type Issues: IssueRepo;
     type Clashes: ClashRepo;
+    type Approvals: ApprovalRepo;
 
     fn validator(&self) -> &Validator;
     fn blobs(&self) -> &Self::Blobs;
@@ -68,6 +72,7 @@ pub trait Services: Send + Sync {
     fn projects(&self) -> &Self::Projects;
     fn issues(&self) -> &Self::Issues;
     fn clashes(&self) -> &Self::Clashes;
+    fn approvals(&self) -> &Self::Approvals;
     /// A fresh id as a lowercase UUID string.
     fn new_id(&self) -> String;
     /// Current time, seconds since the Unix epoch.
@@ -75,6 +80,14 @@ pub trait Services: Send + Sync {
     fn max_upload_bytes(&self) -> usize {
         DEFAULT_MAX_UPLOAD_BYTES
     }
+    /// The clash job queue, when this process runs a worker for it. When None, a check
+    /// runs inside its request and the response is `201` with the result.
+    fn clash_queue(&self) -> Option<&ClashQueue> {
+        None
+    }
+    /// The glTF cache for this service instance. Each instance keeps its own, so two services
+    /// never share entries.
+    fn gltf_cache(&self) -> &GltfCache;
 }
 
 /// Stand-in used when no services are configured. Model routes return 503.
@@ -87,8 +100,17 @@ impl Services for Unconfigured {
     type Projects = Unconfigured;
     type Issues = Unconfigured;
     type Clashes = Unconfigured;
+    type Approvals = Unconfigured;
 
     fn clashes(&self) -> &Self::Clashes {
+        match *self {}
+    }
+
+    fn approvals(&self) -> &Self::Approvals {
+        match *self {}
+    }
+
+    fn gltf_cache(&self) -> &GltfCache {
         match *self {}
     }
 
@@ -146,7 +168,30 @@ impl ModelRepo for Unconfigured {
     }
 }
 
+impl ApprovalRepo for Unconfigured {
+    async fn list(&self, _t: &str, _p: &str) -> Result<Vec<ClashApproval>, RepoError> {
+        match *self {}
+    }
+    async fn upsert(
+        &self,
+        _t: &str,
+        _p: &str,
+        _a: &str,
+        _b: &str,
+        _r: Option<&str>,
+        _by: &str,
+    ) -> Result<(ClashApproval, bool), RepoError> {
+        match *self {}
+    }
+    async fn delete(&self, _t: &str, _p: &str, _a: &str, _b: &str) -> Result<bool, RepoError> {
+        match *self {}
+    }
+}
+
 impl ClashRepo for Unconfigured {
+    async fn unfinished(&self) -> Result<Vec<UnfinishedClash>, RepoError> {
+        match *self {}
+    }
     async fn create(
         &self,
         _t: &str,
@@ -346,6 +391,51 @@ where
             };
             model_gltf(svc, &tenant, mid).await
         }
+        (&Method::POST, ["api", "v1", "projects", pid, "models", mid, "compliance"]) => {
+            if !is_uuid(pid) || !is_uuid(mid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            model_compliance(svc, &tenant, pid, mid, req.into_body()).await
+        }
+        (&Method::GET, ["api", "v1", "projects", pid, "models", base, "diff", compare]) => {
+            if !is_uuid(pid) || !is_uuid(base) || !is_uuid(compare) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            model_diff(svc, &tenant, pid, base, compare).await
+        }
+        (&Method::GET, ["api", "v1", "projects", pid, "clash-approvals"]) => {
+            if !is_uuid(pid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            list_approvals(svc, &tenant, pid).await
+        }
+        (&Method::PUT, ["api", "v1", "projects", pid, "clash-approvals", a, b]) => {
+            if !is_uuid(pid) || !is_uuid(a) || !is_uuid(b) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(caller) = authenticate_caller(svc, req.headers()) else {
+                return unauthorized();
+            };
+            put_approval(svc, &caller, pid, a, b, req.into_body()).await
+        }
+        (&Method::DELETE, ["api", "v1", "projects", pid, "clash-approvals", a, b]) => {
+            if !is_uuid(pid) || !is_uuid(a) || !is_uuid(b) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            delete_approval(svc, &tenant, pid, a, b).await
+        }
         (&Method::POST, ["api", "v1", "projects", pid, "clash-checks"]) => {
             if !is_uuid(pid) {
                 return error(StatusCode::BAD_REQUEST, "bad_id");
@@ -517,14 +607,23 @@ where
         Err(resp) => return *resp,
     };
 
-    let summary = match ifc::summarize(&bytes) {
-        Ok(s) => s,
-        Err(e) => {
+    // Parsing a large file takes long enough to stall the runtime, so it runs on a blocking thread.
+    let parsed = {
+        let bytes = bytes.clone();
+        tokio::task::spawn_blocking(move || ifc::summarize(&bytes)).await
+    };
+    let summary = match parsed {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => {
             return error_with(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "invalid_ifc",
                 &e.to_string(),
             );
+        }
+        Err(e) => {
+            eprintln!("upload: parse task failed: {e}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
         }
     };
 
@@ -696,6 +795,7 @@ where
         assigned_to: input.assigned_to,
         description: None,
         bcf_guid: None,
+        viewpoint: input.viewpoint.as_ref().map(|v| v.to_json()),
     };
     if !is_uuid(&new.id) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
@@ -797,6 +897,16 @@ fn issue_response(r: IssueRecord) -> IssueResponse {
         updated_at: r.updated_at,
         description: r.description,
         bcf_guid: r.bcf_guid,
+        viewpoint: r
+            .viewpoint
+            .as_deref()
+            .and_then(|text| match Viewpoint::from_json_text(text) {
+                Ok(v) => Some(v),
+                Err(m) => {
+                    eprintln!("issue: stored viewpoint is unreadable: {m}");
+                    None
+                }
+            }),
     }
 }
 
@@ -873,6 +983,7 @@ where
         assigned_to: None,
         description: imported.description,
         bcf_guid: Some(imported.guid),
+        viewpoint: None,
     };
     if !is_uuid(&new.id) {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
@@ -947,6 +1058,7 @@ where
             assigned_to: None,
             description: topic.description,
             bcf_guid: Some(topic.guid),
+            viewpoint: None,
         });
     }
 
@@ -960,36 +1072,53 @@ where
     }
 }
 
-/// glTF for one model. The stored IFC is parsed again on every request.
-/// The parse runs on the request's task, so very large models will hold up other requests until it is cached or moved to a worker (todo.md, Phase 4).
+/// glTF for one model. The tenant check runs on every request. The export is cached by
+/// object key, so the IFC is parsed once per model until it is evicted. A cache miss parses
+/// on a blocking thread, so a large model does not hold up the runtime.
 async fn model_gltf<S: Services>(svc: &S, tenant: &str, model_id: &str) -> Response<Full<Bytes>> {
     let record = match svc.models().get(tenant, model_id).await {
         Ok(Some(record)) => record,
         Ok(None) => return error(StatusCode::NOT_FOUND, "not_found"),
         Err(e) => return repo_error(e),
     };
-    let bytes = match svc.blobs().get(&record.object_key).await {
-        Ok(b) => b,
-        Err(BlobError(msg)) => {
-            eprintln!("gltf: cannot read {}: {msg}", record.object_key);
-            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    let cache = svc.gltf_cache();
+    let json = if let Some(hit) = cache.get(&record.object_key) {
+        hit
+    } else {
+        let bytes = match svc.blobs().get(&record.object_key).await {
+            Ok(b) => b,
+            Err(BlobError(msg)) => {
+                eprintln!("gltf: cannot read {}: {msg}", record.object_key);
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+            }
+        };
+        let exported = tokio::task::spawn_blocking(move || {
+            let text =
+                std::str::from_utf8(&bytes).map_err(|_| "stored file is not UTF-8".to_string())?;
+            crate::gltf::export(text).map_err(|e| e.to_string())
+        })
+        .await;
+        match exported {
+            Ok(Ok(text)) => {
+                let json = Bytes::from(text);
+                cache.insert(&record.object_key, json.clone());
+                json
+            }
+            Ok(Err(msg)) => {
+                eprintln!("gltf: model {model_id}: {msg}");
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+            }
+            Err(e) => {
+                eprintln!("gltf: model {model_id}: export task failed: {e}");
+                return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+            }
         }
     };
-    let Ok(text) = std::str::from_utf8(&bytes) else {
-        eprintln!("gltf: stored file for model {model_id} is not UTF-8");
-        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
-    };
-    match crate::gltf::export(text) {
-        Ok(json) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "model/gltf+json")
-            .body(Full::new(Bytes::from(json)))
-            .expect("static response parts are valid"),
-        Err(e) => {
-            eprintln!("gltf: model {model_id}: {e}");
-            error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
-        }
-    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "model/gltf+json")
+        .body(Full::new(json))
+        .expect("static response parts are valid")
 }
 
 /// Start a clash check between two models of the project, run it, and store the result.
@@ -1072,6 +1201,24 @@ where
         Err(e) => return repo_error(e),
     };
 
+    if let Some(queue) = svc.clash_queue() {
+        let job = ClashJob {
+            tenant: tenant.to_string(),
+            record: record.clone(),
+            model_keys: keys,
+        };
+        return match queue.submit(job) {
+            Ok(()) => json(StatusCode::ACCEPTED, clash_response(record).to_json()),
+            Err(_) => {
+                let _ = svc
+                    .clashes()
+                    .set_status(tenant, &id, "failed", None, Some("the job queue is full"))
+                    .await;
+                error(StatusCode::SERVICE_UNAVAILABLE, "queue_full")
+            }
+        };
+    }
+
     match run_clash(svc, tenant, &record, &keys).await {
         Ok(record) => json(StatusCode::CREATED, clash_response(record).to_json()),
         Err(msg) => {
@@ -1094,6 +1241,38 @@ where
 
 /// Read both models, run the check, store the result document, and mark the check completed.
 /// Any failure returns the reason as a string, for the log.
+/// Run one queued check and record its outcome. Called by the queue worker. A failure is
+/// logged here and stored on the check, so the client sees it when it polls.
+pub(crate) async fn process_clash_job<S: Services>(svc: &S, job: ClashJob) {
+    let ClashJob {
+        tenant,
+        record,
+        model_keys,
+    } = job;
+    let id = record.id.clone();
+    if let Err(e) = svc
+        .clashes()
+        .set_status(&tenant, &id, "running", None, None)
+        .await
+    {
+        eprintln!("clash {id}: cannot mark running: {e:?}");
+        return;
+    }
+    if let Err(msg) = run_clash(svc, &tenant, &record, &model_keys).await {
+        eprintln!("clash {id} failed: {msg}");
+        let _ = svc
+            .clashes()
+            .set_status(
+                &tenant,
+                &id,
+                "failed",
+                None,
+                Some("the check could not be completed"),
+            )
+            .await;
+    }
+}
+
 async fn run_clash<S: Services>(
     svc: &S,
     tenant: &str,
@@ -1103,8 +1282,16 @@ async fn run_clash<S: Services>(
     let mut sides = Vec::with_capacity(2);
     for key in model_keys {
         let bytes = svc.blobs().get(key).await.map_err(|BlobError(m)| m)?;
-        let text = std::str::from_utf8(&bytes).map_err(|_| format!("{key} is not UTF-8"))?;
-        sides.push(clash::load(text).map_err(|e| e.to_string())?);
+        let owned_key = key.clone();
+        // Parsing runs on a blocking thread, as for uploads.
+        let loaded = tokio::task::spawn_blocking(move || {
+            let text =
+                std::str::from_utf8(&bytes).map_err(|_| format!("{owned_key} is not UTF-8"))?;
+            clash::load(text).map_err(|e| e.to_string())
+        })
+        .await
+        .map_err(|e| format!("load task failed: {e}"))??;
+        sides.push(loaded);
     }
     let b = sides.pop().expect("two sides");
     let a = sides.pop().expect("two sides");
@@ -1148,16 +1335,259 @@ async fn clash_results<S: Services>(
     let Some(key) = record.result_key else {
         return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
     };
-    match svc.blobs().get(&key).await {
-        Ok(bytes) => Response::builder()
-            .status(StatusCode::OK)
-            .header(header::CONTENT_TYPE, "application/json")
-            .body(Full::new(bytes))
-            .expect("static response parts are valid"),
+    let stored = match svc.blobs().get(&key).await {
+        Ok(bytes) => bytes,
         Err(BlobError(m)) => {
             eprintln!("clash results {key}: {m}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+    };
+    let text = match std::str::from_utf8(&stored) {
+        Ok(t) => t,
+        Err(_) => {
+            eprintln!("clash results {key}: not UTF-8");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+    };
+    let mut pairs = match clash::parse_results(text) {
+        Ok(p) => p,
+        Err(m) => {
+            eprintln!("clash results {key}: {m}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+    };
+    let approvals = match svc.approvals().list(tenant, &record.project_id).await {
+        Ok(a) => a,
+        Err(e) => return repo_error(e),
+    };
+    for pair in &mut pairs {
+        if let Some(found) = approvals
+            .iter()
+            .find(|a| a.a_element == pair.a_element && a.b_element == pair.b_element)
+        {
+            pair.approved = true;
+            pair.approval_reason = found.reason.clone();
+        }
+    }
+    json(StatusCode::OK, clash::render_results(&pairs))
+}
+
+/// Load a model of the project. A model of another project is `404`, as for another tenant.
+async fn model_in_project<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    model_id: &str,
+) -> Result<ModelRecord, Box<Response<Full<Bytes>>>> {
+    match svc.models().get(tenant, model_id).await {
+        Ok(Some(record)) if record.project_id == project_id => Ok(record),
+        Ok(_) => Err(Box::new(error(StatusCode::NOT_FOUND, "not_found"))),
+        Err(e) => Err(Box::new(repo_error(e))),
+    }
+}
+
+/// The IFC text of a stored model. A failure is logged and reported as `500`.
+async fn stored_ifc<S: Services>(
+    svc: &S,
+    record: &ModelRecord,
+) -> Result<String, Box<Response<Full<Bytes>>>> {
+    let bytes = svc
+        .blobs()
+        .get(&record.object_key)
+        .await
+        .map_err(|BlobError(m)| {
+            eprintln!("analysis: cannot read {}: {m}", record.object_key);
+            Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, "internal"))
+        })?;
+    String::from_utf8(bytes.to_vec()).map_err(|_| {
+        eprintln!("analysis: {} is not UTF-8", record.object_key);
+        Box::new(error(StatusCode::INTERNAL_SERVER_ERROR, "internal"))
+    })
+}
+
+/// `POST .../models/{mid}/compliance`: run a declarative rule set over one model (ADR-0014).
+/// The body is the rule set JSON. It runs inside the request, on a blocking thread.
+async fn model_compliance<S, B>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    model_id: &str,
+    body: B,
+) -> Response<Full<Bytes>>
+where
+    S: Services,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let rule_bytes = match read_body(body, analysis::MAX_RULE_SET_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    let rule_set = match String::from_utf8(rule_bytes.to_vec()) {
+        Ok(t) => t,
+        Err(_) => {
+            return error_with(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "the rule set must be UTF-8",
+            )
+        }
+    };
+    let record = match model_in_project(svc, tenant, project_id, model_id).await {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let ifc = match stored_ifc(svc, &record).await {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    match tokio::task::spawn_blocking(move || analysis::check_compliance(&ifc, &rule_set)).await {
+        Ok(Ok(report)) => json(StatusCode::OK, analysis::compliance_json(&report)),
+        Ok(Err(AnalysisError::InvalidRuleSet(m))) => {
+            error_with(StatusCode::UNPROCESSABLE_ENTITY, "invalid_rule_set", &m)
+        }
+        Ok(Err(e)) => {
+            eprintln!("compliance: model {model_id}: {e}");
             error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
         }
+        Err(e) => {
+            eprintln!("compliance: model {model_id}: task failed: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+    }
+}
+
+/// `GET .../models/{base}/diff/{compare}`: what changed between two models of one project
+/// (ADR-0015).
+async fn model_diff<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    base_id: &str,
+    compare_id: &str,
+) -> Response<Full<Bytes>> {
+    let base = match model_in_project(svc, tenant, project_id, base_id).await {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let compare = match model_in_project(svc, tenant, project_id, compare_id).await {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    let base_ifc = match stored_ifc(svc, &base).await {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    let compare_ifc = match stored_ifc(svc, &compare).await {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    match tokio::task::spawn_blocking(move || analysis::diff_models(&base_ifc, &compare_ifc)).await
+    {
+        Ok(Ok(diff)) => json(StatusCode::OK, analysis::diff_json(&diff)),
+        Ok(Err(e)) => {
+            eprintln!("diff {base_id} {compare_id}: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+        Err(e) => {
+            eprintln!("diff {base_id} {compare_id}: task failed: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+    }
+}
+
+/// Longest reason for a clash approval, in characters.
+pub const MAX_APPROVAL_REASON_CHARS: usize = 500;
+
+async fn list_approvals<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+) -> Response<Full<Bytes>> {
+    match svc.approvals().list(tenant, project_id).await {
+        Ok(items) => json(StatusCode::OK, crate::payload::approvals_to_json(&items)),
+        Err(e) => repo_error(e),
+    }
+}
+
+/// `PUT .../clash-approvals/{a}/{b}`: accept a pair of elements as a known clash. `201` when
+/// the approval is new, `200` when it replaces an earlier reason.
+async fn put_approval<S, B>(
+    svc: &S,
+    caller: &Caller,
+    project_id: &str,
+    a: &str,
+    b: &str,
+    body: B,
+) -> Response<Full<Bytes>>
+where
+    S: Services,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let bytes = match read_body(body, MAX_JSON_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    let input = match crate::payload::ApprovalInput::from_json(&bytes) {
+        Ok(i) => i,
+        Err(e) => return error_with(StatusCode::BAD_REQUEST, "invalid_body", &e.to_string()),
+    };
+    if let Some(reason) = &input.reason {
+        if reason.chars().count() > MAX_APPROVAL_REASON_CHARS {
+            return error_with(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "invalid_reason",
+                "reason is longer than 500 characters",
+            );
+        }
+    }
+    if a == b {
+        return error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "same_element",
+            "a clash needs two different elements",
+        );
+    }
+    match svc
+        .approvals()
+        .upsert(
+            &caller.tenant,
+            project_id,
+            a,
+            b,
+            input.reason.as_deref(),
+            &caller.user,
+        )
+        .await
+    {
+        Ok((approval, created)) => {
+            let status = if created {
+                StatusCode::CREATED
+            } else {
+                StatusCode::OK
+            };
+            json(status, crate::payload::approval_to_json(&approval))
+        }
+        Err(e) => repo_error(e),
+    }
+}
+
+/// `DELETE .../clash-approvals/{a}/{b}`: withdraw an approval. `204`, or `404` if there was none.
+async fn delete_approval<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    a: &str,
+    b: &str,
+) -> Response<Full<Bytes>> {
+    match svc.approvals().delete(tenant, project_id, a, b).await {
+        Ok(true) => Response::builder()
+            .status(StatusCode::NO_CONTENT)
+            .body(Full::new(Bytes::new()))
+            .expect("static response parts are valid"),
+        Ok(false) => error(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => repo_error(e),
     }
 }
 
@@ -1170,7 +1600,6 @@ fn clash_response(r: ClashRecord) -> ClashResponse {
         model_b: r.model_b,
         tolerance: r.tolerance,
         error: r.error,
-        result_key: r.result_key,
         created_at: r.created_at,
         completed_at: r.completed_at,
     }

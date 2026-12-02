@@ -126,6 +126,8 @@ pub struct IssueRecord {
     pub description: Option<String>,
     /// The topic guid from an imported BCF markup, if any.
     pub bcf_guid: Option<String>,
+    /// The viewpoint the issue was raised from, as stored JSON text (ADR-0017), if any.
+    pub viewpoint: Option<String>,
 }
 
 /// Data for a new issue.
@@ -140,6 +142,8 @@ pub struct NewIssue {
     pub assigned_to: Option<String>,
     pub description: Option<String>,
     pub bcf_guid: Option<String>,
+    /// Stored JSON text, validated by the caller.
+    pub viewpoint: Option<String>,
 }
 
 /// A partial update. `None` leaves a field unchanged. For `assigned_to`, `Some(None)` unassigns.
@@ -201,8 +205,61 @@ pub struct ClashRecord {
     pub completed_at: Option<String>,
 }
 
-/// Clash check repository port. Every call is scoped to one tenant.
+/// A clash a reviewer has accepted. It is keyed by the pair of element ids, not by a check, so
+/// it applies to every check of the project that finds the pair (ADR-0016).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClashApproval {
+    pub project_id: String,
+    pub a_element: String,
+    pub b_element: String,
+    pub reason: Option<String>,
+    /// The token subject that approved it.
+    pub approved_by: String,
+    pub created_at: String,
+}
+
+/// Clash approval repository port. Every call is scoped to one tenant.
+pub trait ApprovalRepo: Send + Sync {
+    fn list(
+        &self,
+        tenant: &str,
+        project_id: &str,
+    ) -> impl Future<Output = Result<Vec<ClashApproval>, RepoError>> + Send;
+    /// Records an approval, or replaces the reason of an existing one. The flag is true when a
+    /// new approval was recorded. Fails with `NotVisible` if the project is not the tenant's.
+    fn upsert(
+        &self,
+        tenant: &str,
+        project_id: &str,
+        a_element: &str,
+        b_element: &str,
+        reason: Option<&str>,
+        approved_by: &str,
+    ) -> impl Future<Output = Result<(ClashApproval, bool), RepoError>> + Send;
+    /// Removes an approval. False if there was none.
+    fn delete(
+        &self,
+        tenant: &str,
+        project_id: &str,
+        a_element: &str,
+        b_element: &str,
+    ) -> impl Future<Output = Result<bool, RepoError>> + Send;
+}
+
+/// An unfinished clash check, found across tenants at startup (ADR-0013). Only these ids
+/// leave the store. The check itself is read later, through the tenant.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedClash {
+    pub tenant: String,
+    pub id: String,
+    pub project_id: String,
+}
+
+/// Clash check repository port. Every call is scoped to one tenant, except `unfinished`.
 pub trait ClashRepo: Send + Sync {
+    /// Checks still `pending` or `running`, for every tenant. Used once at startup to requeue
+    /// them. Not for request handling.
+    fn unfinished(&self) -> impl Future<Output = Result<Vec<UnfinishedClash>, RepoError>> + Send;
     /// Fails with `NotVisible` if the project is not the tenant's.
     fn create(
         &self,

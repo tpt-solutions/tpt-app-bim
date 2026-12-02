@@ -13,12 +13,13 @@ use bytes::Bytes;
 use http::{header, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use tpt_app_bim_api::{
-    handle,
+    handle, requeue_unfinished_clashes,
     store::{
-        BlobError, BlobStore, ClashRecord, ClashRepo, IssuePatch, IssueRecord, IssueRepo,
-        ModelRecord, ModelRepo, NewIssue, NewModel, ProjectRecord, ProjectRepo, RepoError,
+        ApprovalRepo, BlobError, BlobStore, ClashApproval, ClashRecord, ClashRepo, IssuePatch,
+        IssueRecord, IssueRepo, ModelRecord, ModelRepo, NewIssue, NewModel, ProjectRecord,
+        ProjectRepo, RepoError, UnfinishedClash,
     },
-    Services, Unconfigured,
+    ClashJob, ClashQueue, Services, Unconfigured,
 };
 use tpt_app_bim_auth::{sign_hs256, Validator};
 
@@ -70,6 +71,8 @@ struct FakeRepo {
     issues: Mutex<Vec<(String, IssueRecord)>>,
     /// (owning tenant, record)
     clashes: Mutex<Vec<(String, ClashRecord)>>,
+    /// (owning tenant, record)
+    approvals: Mutex<Vec<(String, ClashApproval)>>,
 }
 
 impl FakeRepo {
@@ -195,6 +198,8 @@ struct Fake {
     models: FakeRepo,
     ids: AtomicU64,
     max_upload: usize,
+    clash_queue: Option<ClashQueue>,
+    gltf_cache: tpt_app_bim_api::gltf::GltfCache,
 }
 
 impl Fake {
@@ -215,21 +220,45 @@ impl Fake {
                 pending: Mutex::new(HashSet::new()),
                 issues: Mutex::new(Vec::new()),
                 clashes: Mutex::new(Vec::new()),
+                approvals: Mutex::new(Vec::new()),
             },
             ids: AtomicU64::new(1),
             max_upload: 64 * 1024 * 1024,
+            clash_queue: None,
+            gltf_cache: Default::default(),
         }
+    }
+
+    /// A fake whose clash checks go through a queue of the given capacity. Returns the receiver for the worker.
+    fn with_queue(capacity: usize) -> (Self, tokio::sync::mpsc::Receiver<ClashJob>) {
+        let (queue, jobs) = ClashQueue::channel(capacity);
+        let mut fake = Self::new();
+        fake.clash_queue = Some(queue);
+        (fake, jobs)
     }
 }
 
 impl Services for Fake {
+    fn clash_queue(&self) -> Option<&ClashQueue> {
+        self.clash_queue.as_ref()
+    }
+
+    fn gltf_cache(&self) -> &tpt_app_bim_api::gltf::GltfCache {
+        &self.gltf_cache
+    }
+
     type Blobs = FakeBlobs;
     type Models = FakeRepo;
     type Projects = FakeRepo;
     type Issues = FakeRepo;
     type Clashes = FakeRepo;
+    type Approvals = FakeRepo;
 
     fn clashes(&self) -> &FakeRepo {
+        &self.models
+    }
+
+    fn approvals(&self) -> &FakeRepo {
         &self.models
     }
 
@@ -729,6 +758,7 @@ impl IssueRepo for FakeRepo {
             updated_at: "2026-12-03T00:00:00Z".into(),
             description: i.description.clone(),
             bcf_guid: i.bcf_guid.clone(),
+            viewpoint: i.viewpoint.clone(),
         };
         self.issues
             .lock()
@@ -1269,6 +1299,7 @@ async fn bcf_container_with_unsupported_status_stores_nothing() {
         updated_at: "2026-01-01T00:00:00Z".into(),
         description: None,
         bcf_guid: Some("topic-x".into()),
+        viewpoint: None,
     };
     let container = tpt_app_bim_api::bcf::export_container(&[record]).unwrap();
     let (status, body) = send_raw(
@@ -1365,7 +1396,91 @@ async fn gltf_export_reports_a_missing_stored_file_as_internal() {
     );
 }
 
+impl ApprovalRepo for FakeRepo {
+    async fn list(&self, tenant: &str, project_id: &str) -> Result<Vec<ClashApproval>, RepoError> {
+        if !self.owns(tenant, project_id) {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .approvals
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, a)| t == tenant && a.project_id == project_id)
+            .map(|(_, a)| a.clone())
+            .collect())
+    }
+
+    async fn upsert(
+        &self,
+        tenant: &str,
+        project_id: &str,
+        a_element: &str,
+        b_element: &str,
+        reason: Option<&str>,
+        approved_by: &str,
+    ) -> Result<(ClashApproval, bool), RepoError> {
+        if !self.owns(tenant, project_id) {
+            return Err(RepoError::NotVisible);
+        }
+        let mut approvals = self.approvals.lock().unwrap();
+        if let Some((_, existing)) = approvals.iter_mut().find(|(t, a)| {
+            t == tenant
+                && a.project_id == project_id
+                && a.a_element == a_element
+                && a.b_element == b_element
+        }) {
+            existing.reason = reason.map(str::to_string);
+            existing.approved_by = approved_by.to_string();
+            return Ok((existing.clone(), false));
+        }
+        let record = ClashApproval {
+            project_id: project_id.to_string(),
+            a_element: a_element.to_string(),
+            b_element: b_element.to_string(),
+            reason: reason.map(str::to_string),
+            approved_by: approved_by.to_string(),
+            created_at: "2026-12-04T00:00:00Z".into(),
+        };
+        approvals.push((tenant.to_string(), record.clone()));
+        Ok((record, true))
+    }
+
+    async fn delete(
+        &self,
+        tenant: &str,
+        project_id: &str,
+        a_element: &str,
+        b_element: &str,
+    ) -> Result<bool, RepoError> {
+        let mut approvals = self.approvals.lock().unwrap();
+        let before = approvals.len();
+        approvals.retain(|(t, a)| {
+            !(t == tenant
+                && a.project_id == project_id
+                && a.a_element == a_element
+                && a.b_element == b_element)
+        });
+        Ok(approvals.len() < before)
+    }
+}
+
 impl ClashRepo for FakeRepo {
+    async fn unfinished(&self) -> Result<Vec<UnfinishedClash>, RepoError> {
+        Ok(self
+            .clashes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, r)| r.status == "pending" || r.status == "running")
+            .map(|(t, r)| UnfinishedClash {
+                tenant: t.clone(),
+                id: r.id.clone(),
+                project_id: r.project_id.clone(),
+            })
+            .collect())
+    }
+
     async fn create(
         &self,
         tenant: &str,
@@ -1502,6 +1617,271 @@ async fn clash_check_runs_and_stores_its_results() {
     assert_eq!(status, StatusCode::OK);
 }
 
+/// Clash → issue → resolve, over the HTTP handler. The issue is not linked to the clash
+/// in storage yet, so the test checks the three steps in sequence and the tenant boundary.
+#[tokio::test]
+async fn clash_to_issue_to_resolved_end_to_end() {
+    let svc = Fake::new();
+    let (_, a) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let (_, b) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let body = format!(
+        r#"{{"model_a":"{}","model_b":"{}","tolerance":0.05}}"#,
+        first_id(&a),
+        first_id(&b)
+    );
+    let clash_uri = format!("/api/v1/projects/{PROJECT_A}/clash-checks");
+
+    // 1. Clash check runs and completes.
+    let (status, created) = send(
+        Some(&svc),
+        Method::POST,
+        &clash_uri,
+        Some(token(TENANT_A)),
+        body.into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(created.contains(r#""status":"completed""#), "{created}");
+    let clash_id = first_id(&created);
+
+    // 2. An issue records the clash.
+    let (status, issue) = send(
+        Some(&svc),
+        Method::POST,
+        &issues_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        json_body(&format!(r#"{{"title":"Clash {clash_id}"}}"#)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{issue}");
+    let issue_id = first_id(&issue);
+
+    // 3. The issue is resolved, and the clash results stay readable.
+    let (status, resolved) = send(
+        Some(&svc),
+        Method::PATCH,
+        &format!("{}/{issue_id}", issues_uri(PROJECT_A)),
+        Some(token(TENANT_A)),
+        json_body(r#"{"status":"resolved"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{resolved}");
+    assert!(resolved.contains(r#""status":"resolved""#), "{resolved}");
+
+    let (status, results) = send(
+        Some(&svc),
+        Method::GET,
+        &format!("{clash_uri}/{clash_id}/results"),
+        Some(token(TENANT_A)),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{results}");
+
+    // Another tenant cannot see or change the issue.
+    let (status, _) = send(
+        Some(&svc),
+        Method::PATCH,
+        &format!("{}/{issue_id}", issues_uri(PROJECT_A)),
+        Some(token(TENANT_B)),
+        json_body(r#"{"status":"open"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// With a queue, the check is accepted as pending and the worker completes it. The client
+/// polls the status until then.
+#[tokio::test]
+async fn clash_check_is_accepted_then_completes_on_the_worker() {
+    let (fake, jobs) = Fake::with_queue(8);
+    let svc = std::sync::Arc::new(fake);
+    tokio::spawn(tpt_app_bim_api::run_worker(svc.clone(), jobs));
+    let (_, a) = send(
+        Some(&*svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let (_, b) = send(
+        Some(&*svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let uri = format!("/api/v1/projects/{PROJECT_A}/clash-checks");
+    let body = format!(
+        r#"{{"model_a":"{}","model_b":"{}","tolerance":0.05}}"#,
+        first_id(&a),
+        first_id(&b)
+    );
+    let (status, accepted) = send(
+        Some(&*svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_A)),
+        body.into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{accepted}");
+    assert!(accepted.contains(r#""status":"pending""#), "{accepted}");
+    let id = first_id(&accepted);
+
+    // The test runtime has no timer, so yield between polls and let the worker run.
+    let mut finished = String::new();
+    for _ in 0..100_000 {
+        let (status, body) = send(
+            Some(&*svc),
+            Method::GET,
+            &format!("{uri}/{id}"),
+            Some(token(TENANT_A)),
+            vec![],
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        if body.contains(r#""status":"completed""#) {
+            finished = body;
+            break;
+        }
+        assert!(!body.contains(r#""status":"failed""#), "{body}");
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        finished.contains(r#""status":"completed""#),
+        "never completed"
+    );
+
+    let (status, results) = send(
+        Some(&*svc),
+        Method::GET,
+        &format!("{uri}/{id}/results"),
+        Some(token(TENANT_A)),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{results}");
+    assert!(results.starts_with(r#"{"pairs":["#), "{results}");
+}
+
+/// After a restart, checks left unfinished are queued again with their model keys. Finished
+/// checks are not queued.
+#[tokio::test]
+async fn unfinished_clash_checks_are_requeued_at_startup() {
+    const PENDING_ID: &str = "00000000-0000-0000-0000-0000000000c1";
+    const DONE_ID: &str = "00000000-0000-0000-0000-0000000000c2";
+    let (fake, mut jobs) = Fake::with_queue(8);
+    let svc = fake;
+    let (_, a) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let (_, b) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let (model_a, model_b) = (first_id(&a), first_id(&b));
+    svc.clashes()
+        .create(TENANT_A, PENDING_ID, PROJECT_A, &model_a, &model_b, 0.0)
+        .await
+        .unwrap();
+    svc.clashes()
+        .create(TENANT_A, DONE_ID, PROJECT_A, &model_a, &model_b, 0.0)
+        .await
+        .unwrap();
+    svc.clashes()
+        .set_status(TENANT_A, DONE_ID, "completed", Some("k.json"), None)
+        .await
+        .unwrap();
+
+    let queued = requeue_unfinished_clashes(&svc).await.unwrap();
+
+    assert_eq!(queued, 1);
+    let job = jobs.try_recv().expect("the pending check is queued");
+    assert_eq!(job.tenant, TENANT_A);
+    assert_eq!(job.record.id, PENDING_ID);
+    assert_eq!(job.model_keys.len(), 2);
+    assert!(
+        jobs.try_recv().is_err(),
+        "the completed check is not queued"
+    );
+}
+
+/// A full queue refuses the check with 503 instead of waiting.
+#[tokio::test]
+async fn clash_check_is_refused_when_the_queue_is_full() {
+    // Capacity 1 and no worker, so the first job waits in the queue.
+    let (fake, _jobs) = Fake::with_queue(1);
+    let svc = fake;
+    let (_, a) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let (_, b) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let uri = format!("/api/v1/projects/{PROJECT_A}/clash-checks");
+    let body = format!(
+        r#"{{"model_a":"{}","model_b":"{}"}}"#,
+        first_id(&a),
+        first_id(&b)
+    );
+    let (status, first) = send(
+        Some(&svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_A)),
+        body.clone().into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+
+    let (status, refused) = send(
+        Some(&svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_A)),
+        body.into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refused}");
+    assert!(refused.contains("queue_full"), "{refused}");
+}
+
 #[tokio::test]
 async fn clash_check_refuses_bad_input_and_other_tenants() {
     let svc = Fake::new();
@@ -1578,4 +1958,355 @@ async fn clash_check_refuses_bad_input_and_other_tenants() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (_, list_b) = send(Some(&svc), Method::GET, &uri, Some(token(TENANT_B)), vec![]).await;
     assert_eq!(list_b, "[]");
+}
+
+// ---- Analysis and clash approvals (ADR-0014, ADR-0015, ADR-0016) ----
+
+const CHECK: &str = "00000000-0000-0000-0000-0000000000c9";
+const ELEMENT_A: &str = "00000000-0000-0000-0000-0000000000a1";
+const ELEMENT_B: &str = "00000000-0000-0000-0000-0000000000b1";
+const EXAMPLE_RULES: &str = include_str!("../../../docs/rules/example-volume.json");
+
+fn approvals_uri(project: &str) -> String {
+    format!("/api/v1/projects/{project}/clash-approvals")
+}
+
+fn approval_uri(project: &str, a: &str, b: &str) -> String {
+    format!("{}/{a}/{b}", approvals_uri(project))
+}
+
+/// A completed check whose stored result holds one pair, between `a` and `b`.
+async fn seed_completed_check(svc: &Fake, check: &str, a: &str, b: &str) {
+    let doc = format!(
+        r#"{{"pairs":[{{"a_element":"{a}","a_name":"Wall A","a_category":"Wall","b_element":"{b}","b_name":"Slab B","b_category":"Slab","triangle_pairs":2,"overlap_volume":0.5}}]}}"#
+    );
+    let key = format!("projects/{PROJECT_A}/clash-checks/{check}.json");
+    svc.blobs().put(&key, Bytes::from(doc)).await.unwrap();
+    svc.clashes()
+        .create(TENANT_A, check, PROJECT_A, ELEMENT_A, ELEMENT_B, 0.0)
+        .await
+        .unwrap();
+    svc.clashes()
+        .set_status(TENANT_A, check, "completed", Some(&key), None)
+        .await
+        .unwrap();
+}
+
+fn results_uri(check: &str) -> String {
+    format!("/api/v1/projects/{PROJECT_A}/clash-checks/{check}/results")
+}
+
+/// An approval is recorded once, its reason can be replaced, it shows on the check's results,
+/// and it can be withdrawn.
+#[tokio::test]
+async fn clash_approval_is_recorded_shown_in_results_and_withdrawn() {
+    let svc = Fake::new();
+    seed_completed_check(&svc, CHECK, ELEMENT_A, ELEMENT_B).await;
+    let uri = approval_uri(PROJECT_A, ELEMENT_A, ELEMENT_B);
+
+    let (status, body) = send(
+        Some(&svc),
+        Method::PUT,
+        &uri,
+        Some(token(TENANT_A)),
+        json_body(r#"{"reason":"door swing, by design"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    assert!(
+        body.contains(r#""approved_by":"00000000-0000-0000-0000-0000000000e1""#),
+        "{body}"
+    );
+
+    // Replacing the reason is not a second approval, so it returns 200.
+    let (status, _) = send(
+        Some(&svc),
+        Method::PUT,
+        &uri,
+        Some(token(TENANT_A)),
+        json_body(r#"{"reason":"checked on site"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, list) = send(
+        Some(&svc),
+        Method::GET,
+        &approvals_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list.matches(r#""a_element""#).count(), 1, "{list}");
+    assert!(list.contains("checked on site"), "{list}");
+
+    let (status, results) = send(
+        Some(&svc),
+        Method::GET,
+        &results_uri(CHECK),
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(results.contains(r#""approved":true"#), "{results}");
+    assert!(
+        results.contains(r#""approval_reason":"checked on site""#),
+        "{results}"
+    );
+
+    let (status, _) = send(
+        Some(&svc),
+        Method::DELETE,
+        &uri,
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, _) = send(
+        Some(&svc),
+        Method::DELETE,
+        &uri,
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    let (_, results) = send(
+        Some(&svc),
+        Method::GET,
+        &results_uri(CHECK),
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert!(results.contains(r#""approved":false"#), "{results}");
+}
+
+/// Another tenant cannot approve or see approvals in this project. Bad input is refused.
+#[tokio::test]
+async fn clash_approval_is_tenant_scoped_and_validated() {
+    let svc = Fake::new();
+    let uri = approval_uri(PROJECT_A, ELEMENT_A, ELEMENT_B);
+
+    let (status, _) = send(
+        Some(&svc),
+        Method::PUT,
+        &uri,
+        Some(token(TENANT_B)),
+        json_body("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another tenant's project");
+
+    let (status, _) = send(
+        Some(&svc),
+        Method::PUT,
+        &approval_uri(PROJECT_A, "not-a-uuid", ELEMENT_B),
+        Some(token(TENANT_A)),
+        json_body("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, body) = send(
+        Some(&svc),
+        Method::PUT,
+        &approval_uri(PROJECT_A, ELEMENT_A, ELEMENT_A),
+        Some(token(TENANT_A)),
+        json_body("{}"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("same_element"), "{body}");
+
+    let long = "x".repeat(501);
+    let (status, body) = send(
+        Some(&svc),
+        Method::PUT,
+        &uri,
+        Some(token(TENANT_A)),
+        json_body(&format!(r#"{{"reason":"{long}"}}"#)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("invalid_reason"), "{body}");
+
+    let (status, _) = send(
+        Some(&svc),
+        Method::PUT,
+        &uri,
+        Some(token(TENANT_A)),
+        json_body(r#"{"reason":"ok","priority":"high"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "unknown field is refused");
+
+    let (status, _) = send(Some(&svc), Method::PUT, &uri, None, json_body("{}")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+/// A rule set runs over a stored model. A malformed or self-test-failing rule set is refused.
+#[tokio::test]
+async fn compliance_runs_a_rule_set_over_a_stored_model() {
+    let svc = Fake::new();
+    let (_, up) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let model = first_id(&up);
+    let uri = format!("/api/v1/projects/{PROJECT_A}/models/{model}/compliance");
+
+    let (status, body) = send(
+        Some(&svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_A)),
+        EXAMPLE_RULES.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(r#""rule_set":{"id":"test/volume""#), "{body}");
+
+    let wrong = EXAMPLE_RULES.replace("\"expect_failed\": 1", "\"expect_failed\": 9");
+    let (status, body) = send(
+        Some(&svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_A)),
+        wrong.into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+    assert!(body.contains("invalid_rule_set"), "{body}");
+
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_B)),
+        EXAMPLE_RULES.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "another tenant's model");
+
+    let elsewhere = format!("/api/v1/projects/{UNKNOWN_PROJECT}/models/{model}/compliance");
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &elsewhere,
+        Some(token(TENANT_A)),
+        EXAMPLE_RULES.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "model under another project");
+}
+
+/// Two uploads of the same design compare as unchanged. A model of another tenant is not found.
+#[tokio::test]
+async fn diff_compares_two_stored_models_of_one_project() {
+    let svc = Fake::new();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (_, up) = send(
+            Some(&svc),
+            Method::POST,
+            &upload_uri(PROJECT_A),
+            Some(token(TENANT_A)),
+            EXTRUDED.to_vec(),
+        )
+        .await;
+        ids.push(first_id(&up));
+    }
+    let uri = format!(
+        "/api/v1/projects/{PROJECT_A}/models/{}/diff/{}",
+        ids[0], ids[1]
+    );
+
+    let (status, body) = send(
+        Some(&svc),
+        Method::GET,
+        &uri,
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.contains(r#""added":0"#), "{body}");
+    assert!(body.contains(r#""removed":0"#), "{body}");
+    assert!(body.contains(r#""moved":0"#), "{body}");
+
+    let (status, _) = send(
+        Some(&svc),
+        Method::GET,
+        &uri,
+        Some(token(TENANT_B)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// An issue raised from the 3D view keeps its viewpoint, and an issue without one returns null.
+#[tokio::test]
+async fn issue_keeps_the_viewpoint_it_was_raised_from() {
+    let svc = Fake::new();
+    let body = json_body(
+        r#"{"title":"Door clashes with beam",
+            "viewpoint":{"camera":{"target":[1,2,0.5],"yaw":0.8,"pitch":-0.4,"distance":9},
+                         "section_height":2.5,
+                         "selected":[{"name":"Door D1","category":"Door"}]}}"#,
+    );
+    let (status, created) = send(
+        Some(&svc),
+        Method::POST,
+        &issues_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(created.contains(r#""target":[1,2,0.5]"#), "{created}");
+    assert!(created.contains(r#""section_height":2.5"#), "{created}");
+    assert!(created.contains(r#""name":"Door D1""#), "{created}");
+
+    let (status, plain) = send(
+        Some(&svc),
+        Method::POST,
+        &issues_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        json_body(r#"{"title":"No view"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{plain}");
+    assert!(plain.contains(r#""viewpoint":null"#), "{plain}");
+
+    let (status, list) = send(
+        Some(&svc),
+        Method::GET,
+        &issues_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list.contains(r#""name":"Door D1""#), "{list}");
+
+    // A refused viewpoint stores nothing.
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &issues_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        json_body(r#"{"title":"bad","viewpoint":{"camera":{"target":[0,0,0],"yaw":0,"pitch":0,"distance":0}}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

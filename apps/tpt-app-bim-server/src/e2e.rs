@@ -24,7 +24,7 @@ use tpt_app_bim_api::{handle, Services};
 use tpt_app_bim_auth::sign_hs256;
 use tpt_app_bim_persist::postgres::{pool, Db};
 
-use crate::config::ServiceConfig;
+use crate::config::{BlobSettings, ServiceConfig};
 use crate::services::build;
 
 /// Both tests reset the same database, so they run one at a time.
@@ -122,7 +122,7 @@ async fn reset_database(admin_url: &str) {
                END IF; \
              END $$; \
              GRANT USAGE ON SCHEMA public TO {APP_ROLE}; \
-             GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {APP_ROLE};"
+             GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO {APP_ROLE}; \n             GRANT EXECUTE ON FUNCTION recover_unfinished_clash_checks() TO {APP_ROLE};"
         ))
         .await
         .expect("create app role");
@@ -173,16 +173,18 @@ async fn upload_list_get_with_tenant_isolation() {
         .await
         .unwrap();
 
-    let svc = build(&ServiceConfig {
+    let (svc, _jobs) = build(&ServiceConfig {
         database_url: app_url,
         pool_size: 4,
-        s3_endpoint: format!("http://{s3_addr}"),
-        s3_region: "us-east-1".into(),
-        s3_access_key: "AKIAIOSFODNN7EXAMPLE".into(),
-        s3_secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
-        s3_bucket: BUCKET.into(),
+        blobs: BlobSettings::S3 {
+            endpoint: format!("http://{s3_addr}"),
+            region: "us-east-1".into(),
+            access_key: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            bucket: BUCKET.into(),
+        },
         jwt_secret: SECRET.as_bytes().to_vec(),
-        jwt_issuer: Some("https://issuer.example/auth/v1".into()),
+        jwt_issuer: "https://issuer.example/auth/v1".into(),
     })
     .expect("services build");
 
@@ -294,19 +296,16 @@ async fn sweep_removes_stale_pending_model_and_its_blob() {
         .unwrap()
         .insert(format!("/{BUCKET}/{stale_key}"), Bytes::from_static(SAMPLE));
 
-    let store = tpt_app_bim_persist::object_store::ObjectStore::new(
-        tpt_app_bim_persist::object_store::ObjectStoreConfig {
-            endpoint: format!("http://{s3_addr}"),
-            region: "us-east-1".into(),
-            credentials: tpt_app_bim_persist::sigv4::Credentials::new(
-                "AKIAIOSFODNN7EXAMPLE",
-                "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
-            ),
-        },
-    )
+    let blobs = crate::services::build_blobs(&BlobSettings::S3 {
+        endpoint: format!("http://{s3_addr}"),
+        region: "us-east-1".into(),
+        access_key: "AKIAIOSFODNN7EXAMPLE".into(),
+        secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+        bucket: BUCKET.into(),
+    })
     .unwrap();
 
-    let report = crate::sweep::run(&db, &store, BUCKET, 3600).await.unwrap();
+    let report = crate::sweep::run(&db, &blobs, 3600).await.unwrap();
     assert_eq!(report.removed, 1, "{report:?}");
     assert_eq!(report.failed, 0);
     assert!(objects.lock().unwrap().is_empty(), "blob left behind");
@@ -338,16 +337,18 @@ async fn issues_over_http_on_the_real_database() {
     seed.create_project(TENANT_A, PROJECT_A, "Seed project")
         .await
         .unwrap();
-    let svc = build(&ServiceConfig {
+    let (svc, _jobs) = build(&ServiceConfig {
         database_url: app_url,
         pool_size: 4,
-        s3_endpoint: "http://127.0.0.1:9".into(),
-        s3_region: "us-east-1".into(),
-        s3_access_key: "ak".into(),
-        s3_secret_key: "sk".into(),
-        s3_bucket: BUCKET.into(),
+        blobs: BlobSettings::S3 {
+            endpoint: "http://127.0.0.1:9".into(),
+            region: "us-east-1".into(),
+            access_key: "ak".into(),
+            secret_key: "sk".into(),
+            bucket: BUCKET.into(),
+        },
         jwt_secret: SECRET.as_bytes().to_vec(),
-        jwt_issuer: Some("https://issuer.example/auth/v1".into()),
+        jwt_issuer: "https://issuer.example/auth/v1".into(),
     })
     .expect("services build");
 
@@ -391,4 +392,69 @@ async fn issues_over_http_on_the_real_database() {
     );
     let (_, list_b) = call(&svc, Method::GET, &issues_uri, TENANT_B, vec![]).await;
     assert_eq!(list_b, "[]");
+}
+
+/// A check left `pending` by a previous run is put back on the queue at startup, through the
+/// app role and the owner-only recovery function (ADR-0013).
+#[tokio::test]
+async fn unfinished_clash_check_is_requeued_on_the_real_database() {
+    let (Ok(admin_url), Ok(app_url)) = (
+        std::env::var("TPT_TEST_DATABASE_URL"),
+        std::env::var("TPT_TEST_APP_DATABASE_URL"),
+    ) else {
+        eprintln!("skipping: TPT_TEST_DATABASE_URL and TPT_TEST_APP_DATABASE_URL not both set");
+        return;
+    };
+    let _serial = SERIAL.lock().await;
+    reset_database(&admin_url).await;
+    let (s3_addr, _objects) = start_fake_s3().await;
+
+    const MODEL: &str = "00000000-0000-0000-0000-0000000000a1";
+    const CLASH: &str = "00000000-0000-0000-0000-0000000000c1";
+    let seed = Db::new(pool(app_url.parse().unwrap(), 2).unwrap());
+    seed.create_project(TENANT_A, PROJECT_A, "Seed project")
+        .await
+        .unwrap();
+    seed.create_model(
+        TENANT_A,
+        MODEL,
+        PROJECT_A,
+        "Structure",
+        "models/a/structure.ifc",
+    )
+    .await
+    .unwrap();
+    // A model is visible only once its upload is confirmed, as in a real upload.
+    assert!(seed.mark_model_ready(TENANT_A, MODEL).await.unwrap());
+    seed.create_clash(TENANT_A, CLASH, PROJECT_A, MODEL, MODEL, 0.0)
+        .await
+        .unwrap();
+
+    // The "restart": a fresh services value, with no queued jobs in memory.
+    let (svc, mut jobs) = build(&ServiceConfig {
+        database_url: app_url,
+        pool_size: 4,
+        blobs: BlobSettings::S3 {
+            endpoint: format!("http://{s3_addr}"),
+            region: "us-east-1".into(),
+            access_key: "AKIAIOSFODNN7EXAMPLE".into(),
+            secret_key: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY".into(),
+            bucket: BUCKET.into(),
+        },
+        jwt_secret: SECRET.as_bytes().to_vec(),
+        jwt_issuer: "https://issuer.example/auth/v1".into(),
+    })
+    .expect("services build");
+
+    let queued = tpt_app_bim_api::requeue_unfinished_clashes(&svc)
+        .await
+        .expect("requeue");
+    assert_eq!(queued, 1);
+    let job = jobs.try_recv().expect("the pending check is queued");
+    assert_eq!(job.tenant, TENANT_A);
+    assert_eq!(job.record.id, CLASH);
+    assert_eq!(
+        job.model_keys,
+        vec!["models/a/structure.ifc", "models/a/structure.ifc"]
+    );
 }

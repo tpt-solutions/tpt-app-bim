@@ -1,0 +1,72 @@
+{
+  "meta": {
+    "id": "test/volume",
+    "version": "1.0.0",
+    "title": "Walls have volume",
+    "source": "test"
+  },
+  "rules": [
+    {
+      "id": "V-01",
+      "title": "Walls have at least 0.5 m3",
+      "category": "Wall",
+      "constraint": {
+        "MinQuantity": {
+          "name": "GrossVolume",
+          "min": 0.5
+        }
+      }
+    }
+  ],
+  "samples": [
+    {
+      "name": "one thin wall",
+      "model": {
+        "id": "00000000-0000-0000-0000-000000000000",
+        "name": "sample",
+        "default_system": "master_format",
+        "elements": [
+          {
+            "id": "af433bcb-3dd2-52c7-b540-7f5b817f043d",
+            "name": "thin",
+            "category": "Wall",
+            "quantity_sets": [
+              {
+                "name": "BaseQuantities",
+                "quantities": [
+                  {
+                    "name": "GrossVolume",
+                    "quantity": {
+                      "type": "volume",
+                      "value": 0.2
+                    }
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "id": "80f3c3e8-9c83-5a1a-b576-6389fe7bef48",
+            "name": "thick",
+            "category": "Wall",
+            "quantity_sets": [
+              {
+                "name": "BaseQuantities",
+                "quantities": [
+                  {
+                    "name": "GrossVolume",
+                    "quantity": {
+                      "type": "volume",
+                      "value": 0.8
+                    }
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expect_failed": 1
+    }
+  ]
+}

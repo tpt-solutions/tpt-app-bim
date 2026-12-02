@@ -56,6 +56,18 @@ pub const MIGRATIONS: &[Migration] = &[
         version: "0008_clash_checks_models",
         sql: include_str!("../../../migrations/0008_clash_checks_models.sql"),
     },
+    Migration {
+        version: "0009_clash_recovery",
+        sql: include_str!("../../../migrations/0009_clash_recovery.sql"),
+    },
+    Migration {
+        version: "0010_clash_approvals",
+        sql: include_str!("../../../migrations/0010_clash_approvals.sql"),
+    },
+    Migration {
+        version: "0011_issue_viewpoint",
+        sql: include_str!("../../../migrations/0011_issue_viewpoint.sql"),
+    },
 ];
 
 /// Advisory lock key for migration runs. Arbitrary, but fixed across releases.

@@ -1,13 +1,66 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! glTF export of a stored IFC model (spec §7, Phase 2.3).
 //!
-//! The IFC file is the source of truth. Each request parses it again with tpt-c-ifc
-//! and writes one glTF node per element that has geometry. Nothing is cached yet.
+//! The IFC file is the source of truth. The first request for a model parses it with
+//! tpt-c-ifc and writes one glTF node per element that has geometry. The result is kept
+//! in a bounded cache keyed by the object key, which is unique per upload and never
+//! rewritten, so a cached entry cannot go stale. Callers must still check tenant access
+//! before reading the cache.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
+use std::sync::Mutex;
 
+use bytes::Bytes;
 use tpt_c_gltf::{export_meshes, GltfError, MeshItem};
+
+/// Most glTF documents kept at once.
+const CACHE_MAX_ENTRIES: usize = 16;
+/// Total bytes kept at once. A single export larger than this is not cached.
+const CACHE_MAX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Bounded first-in, first-out cache of exported glTF documents.
+#[derive(Default)]
+pub struct GltfCache {
+    inner: Mutex<CacheState>,
+}
+
+#[derive(Default)]
+struct CacheState {
+    entries: HashMap<String, Bytes>,
+    order: VecDeque<String>,
+    bytes: usize,
+}
+
+impl GltfCache {
+    /// The cached document for an object key, if present.
+    pub fn get(&self, key: &str) -> Option<Bytes> {
+        let state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        state.entries.get(key).cloned()
+    }
+
+    /// Store a document. Evicts the oldest entries until the limits hold.
+    pub fn insert(&self, key: &str, json: Bytes) {
+        if json.len() > CACHE_MAX_BYTES {
+            return;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if state.entries.contains_key(key) {
+            return;
+        }
+        state.bytes += json.len();
+        state.entries.insert(key.to_string(), json);
+        state.order.push_back(key.to_string());
+        while state.entries.len() > CACHE_MAX_ENTRIES || state.bytes > CACHE_MAX_BYTES {
+            let Some(oldest) = state.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = state.entries.remove(&oldest) {
+                state.bytes -= removed.len();
+            }
+        }
+    }
+}
 
 /// Why a model could not be exported.
 #[derive(Debug)]
@@ -104,5 +157,31 @@ mod tests {
     #[test]
     fn rejects_text_that_is_not_ifc() {
         assert!(matches!(export("hello"), Err(ExportError::Ifc(_))));
+    }
+
+    #[test]
+    fn cache_returns_what_was_inserted() {
+        let cache = GltfCache::default();
+        assert!(cache.get("a").is_none());
+        cache.insert("a", Bytes::from_static(b"{}"));
+        assert_eq!(cache.get("a").unwrap(), Bytes::from_static(b"{}"));
+    }
+
+    #[test]
+    fn cache_evicts_oldest_past_entry_limit() {
+        let cache = GltfCache::default();
+        for i in 0..=CACHE_MAX_ENTRIES {
+            cache.insert(&format!("k{i}"), Bytes::from_static(b"x"));
+        }
+        assert!(cache.get("k0").is_none(), "oldest entry should be evicted");
+        assert!(cache.get(&format!("k{CACHE_MAX_ENTRIES}")).is_some());
+    }
+
+    #[test]
+    fn cache_skips_documents_over_byte_limit() {
+        let cache = GltfCache::default();
+        let big = Bytes::from(vec![b' '; CACHE_MAX_BYTES + 1]);
+        cache.insert("big", big);
+        assert!(cache.get("big").is_none());
     }
 }

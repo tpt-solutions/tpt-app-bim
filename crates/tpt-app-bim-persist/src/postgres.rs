@@ -44,6 +44,7 @@ pub struct IssueRow {
     pub description: Option<String>,
     pub bcf_guid: Option<String>,
     pub updated_at: String,
+    pub viewpoint: Option<String>,
 }
 
 /// A pending model the sweeper may remove: its id and the object it points at.
@@ -315,8 +316,8 @@ impl Db {
         let row = tx
             .query_one(
                 &format!(
-                    "INSERT INTO issues (id, project_id, title, status, assigned_to, created_by, description, bcf_guid) \
-                     VALUES ($1::text::uuid, $2::text::uuid, $3, $8, $4::text::uuid, $5::text::uuid, $6, $7) \
+                    "INSERT INTO issues (id, project_id, title, status, assigned_to, created_by, description, bcf_guid, viewpoint) \
+                     VALUES ($1::text::uuid, $2::text::uuid, $3, $8, $4::text::uuid, $5::text::uuid, $6, $7, $9) \
                      RETURNING {ISSUE_COLUMNS}"
                 ),
                 &[
@@ -328,6 +329,7 @@ impl Db {
                     &new.description,
                     &new.bcf_guid,
                     &new.status,
+                    &new.viewpoint,
                 ],
             )
             .await?;
@@ -346,8 +348,8 @@ impl Db {
         let tx = client.transaction().await?;
         set_tenant(&tx, tenant).await?;
         let sql = format!(
-            "INSERT INTO issues (id, project_id, title, status, assigned_to, created_by, description, bcf_guid) \
-             VALUES ($1::text::uuid, $2::text::uuid, $3, $8, $4::text::uuid, $5::text::uuid, $6, $7) \
+            "INSERT INTO issues (id, project_id, title, status, assigned_to, created_by, description, bcf_guid, viewpoint) \
+             VALUES ($1::text::uuid, $2::text::uuid, $3, $8, $4::text::uuid, $5::text::uuid, $6, $7, $9) \
              RETURNING {ISSUE_COLUMNS}"
         );
         let mut out = Vec::with_capacity(rows.len());
@@ -364,6 +366,7 @@ impl Db {
                         &new.description,
                         &new.bcf_guid,
                         &new.status,
+                        &new.viewpoint,
                     ],
                 )
                 .await?;
@@ -534,6 +537,114 @@ impl Db {
         Ok(rows.iter().map(clash_from_row).collect())
     }
 
+    /// Approvals of a project, oldest first.
+    pub async fn list_approvals(
+        &self,
+        tenant: &str,
+        project_id: &str,
+    ) -> Result<Vec<ApprovalRow>, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT {APPROVAL_COLUMNS} FROM clash_approvals \
+                     WHERE project_id = $1::text::uuid ORDER BY created_at, a_element, b_element"
+                ),
+                &[&project_id],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(rows.iter().map(approval_from_row).collect())
+    }
+
+    /// Record an approval, or replace its reason. Returns the row and whether it is new.
+    pub async fn upsert_approval(
+        &self,
+        tenant: &str,
+        project_id: &str,
+        a_element: &str,
+        b_element: &str,
+        reason: Option<&str>,
+        approved_by: &str,
+    ) -> Result<(ApprovalRow, bool), DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let row = tx
+            .query_one(
+                &format!(
+                    "INSERT INTO clash_approvals (project_id, a_element, b_element, reason, approved_by) \
+                     VALUES ($1::text::uuid, $2::text::uuid, $3::text::uuid, $4, $5::text::uuid) \
+                     ON CONFLICT (project_id, a_element, b_element) \
+                     DO UPDATE SET reason = EXCLUDED.reason, approved_by = EXCLUDED.approved_by \
+                     RETURNING {APPROVAL_COLUMNS}, (xmax = 0) AS inserted"
+                ),
+                &[&project_id, &a_element, &b_element, &reason, &approved_by],
+            )
+            .await?;
+        let inserted: bool = row.get(6);
+        tx.commit().await?;
+        Ok((approval_from_row(&row), inserted))
+    }
+
+    /// Remove an approval. False if there was none, or the project is not visible.
+    pub async fn delete_approval(
+        &self,
+        tenant: &str,
+        project_id: &str,
+        a_element: &str,
+        b_element: &str,
+    ) -> Result<bool, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let removed = tx
+            .execute(
+                "DELETE FROM clash_approvals WHERE project_id = $1::text::uuid \
+                 AND a_element = $2::text::uuid AND b_element = $3::text::uuid",
+                &[&project_id, &a_element, &b_element],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(removed > 0)
+    }
+
+    /// Unfinished checks of every tenant, through the owner-only recovery function (ADR-0013,
+    /// migration 0009). No tenant is set: the function returns only ids, tenants and projects.
+    pub async fn unfinished_clashes(&self) -> Result<Vec<UnfinishedClashRow>, DbError> {
+        let client = self.checkout().await?;
+        let rows = client
+            .query(
+                "SELECT clash_id::text, tenant_uuid::text, project_uuid::text \
+                 FROM recover_unfinished_clash_checks()",
+                &[],
+            )
+            .await?;
+        Ok(rows
+            .iter()
+            .map(|r| UnfinishedClashRow {
+                clash_id: r.get(0),
+                tenant_id: r.get(1),
+                project_id: r.get(2),
+            })
+            .collect())
+    }
+
+    /// True if the role the pool connects as is a superuser or has BYPASSRLS. Either one skips
+    /// row-level security, so the server must refuse to start with it (ADR-0005, ADR-0008).
+    pub async fn connects_as_privileged_role(&self) -> Result<bool, DbError> {
+        let client = self.checkout().await?;
+        let row = client
+            .query_one(
+                "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user",
+                &[],
+            )
+            .await?;
+        Ok(row.get(0))
+    }
+
     async fn checkout(&self) -> Result<deadpool_postgres::Object, DbError> {
         self.pool
             .get()
@@ -554,12 +665,13 @@ fn issue_from_row(r: &tokio_postgres::Row) -> IssueRow {
         updated_at: r.get(7),
         description: r.get(8),
         bcf_guid: r.get(9),
+        viewpoint: r.get(10),
     }
 }
 
 /// Column list shared by every issue query. Keep it in step with `issue_from_row`.
 const ISSUE_COLUMNS: &str = "id::text, project_id::text, title, status, assigned_to::text, \
-    created_by::text, created_at::text, updated_at::text, description, bcf_guid";
+    created_by::text, created_at::text, updated_at::text, description, bcf_guid, viewpoint";
 fn project_from_row(r: &tokio_postgres::Row) -> ProjectRow {
     ProjectRow {
         id: r.get(0),
@@ -583,6 +695,39 @@ async fn set_tenant(tx: &tokio_postgres::Transaction<'_>, tenant: &str) -> Resul
     tx.execute("SELECT set_config('app.tenant_id', $1, true)", &[&tenant])
         .await?;
     Ok(())
+}
+
+/// A clash approval as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRow {
+    pub project_id: String,
+    pub a_element: String,
+    pub b_element: String,
+    pub reason: Option<String>,
+    pub approved_by: String,
+    pub created_at: String,
+}
+
+const APPROVAL_COLUMNS: &str = "project_id::text, a_element::text, b_element::text, reason, \
+     approved_by::text, created_at::text";
+
+fn approval_from_row(r: &tokio_postgres::Row) -> ApprovalRow {
+    ApprovalRow {
+        project_id: r.get(0),
+        a_element: r.get(1),
+        b_element: r.get(2),
+        reason: r.get(3),
+        approved_by: r.get(4),
+        created_at: r.get(5),
+    }
+}
+
+/// An unfinished clash check, as the recovery function returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnfinishedClashRow {
+    pub clash_id: String,
+    pub tenant_id: String,
+    pub project_id: String,
 }
 
 /// A clash check as stored.
@@ -629,4 +774,5 @@ pub struct NewIssueRow<'a> {
     pub assigned_to: Option<&'a str>,
     pub description: Option<&'a str>,
     pub bcf_guid: Option<&'a str>,
+    pub viewpoint: Option<&'a str>,
 }

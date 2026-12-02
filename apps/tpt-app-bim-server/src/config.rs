@@ -1,22 +1,28 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Environment configuration. Pure: takes a lookup function, so tests need no real environment.
 //!
-//! Services (database, object store, JWT) are all-or-nothing. With none set,
+//! Services (database, blob storage, JWT) are all-or-nothing. With none set,
 //! the server runs and model routes return 503. With some set but not all,
 //! startup fails, so a half-configured deployment cannot run silently.
+//!
+//! Blob storage is either S3 (`TPT_S3_*`, for deployments) or a directory (`TPT_BLOB_DIR`, for
+//! running on one desktop). The two cannot be combined.
 
 use std::fmt;
+use std::path::PathBuf;
 
 /// Minimum JWT secret length in bytes. HS256 needs a key at least as long as the hash output.
 pub const MIN_JWT_SECRET_LEN: usize = 32;
 
-const SERVICE_VARS: &[&str] = &[
-    "TPT_DATABASE_URL",
+/// Variables every service configuration needs, whatever the blob storage.
+const CORE_VARS: &[&str] = &["TPT_DATABASE_URL", "TPT_JWT_SECRET", "TPT_JWT_ISSUER"];
+
+/// Variables for S3 blob storage. All four are needed together.
+const S3_VARS: &[&str] = &[
     "TPT_S3_ENDPOINT",
     "TPT_S3_ACCESS_KEY",
     "TPT_S3_SECRET_KEY",
     "TPT_S3_BUCKET",
-    "TPT_JWT_SECRET",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -25,20 +31,53 @@ pub struct Config {
     pub services: Option<ServiceConfig>,
 }
 
+/// Where uploaded files are kept.
+#[derive(Clone, PartialEq, Eq)]
+pub enum BlobSettings {
+    /// An S3-compatible store. `endpoint` is `http://host:port`: plain HTTP only (ADR-0002).
+    S3 {
+        endpoint: String,
+        region: String,
+        access_key: String,
+        secret_key: String,
+        bucket: String,
+    },
+    /// A directory on this machine (`TPT_BLOB_DIR`). For running the whole app on one desktop.
+    /// Not shared between replicas.
+    Dir(PathBuf),
+}
+
+// Redact keys so a stray `{:?}` cannot leak them into logs.
+impl fmt::Debug for BlobSettings {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BlobSettings::S3 {
+                endpoint,
+                region,
+                bucket,
+                ..
+            } => f
+                .debug_struct("S3")
+                .field("endpoint", endpoint)
+                .field("region", region)
+                .field("access_key", &"<redacted>")
+                .field("secret_key", &"<redacted>")
+                .field("bucket", bucket)
+                .finish(),
+            BlobSettings::Dir(dir) => f.debug_tuple("Dir").field(dir).finish(),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServiceConfig {
     /// Postgres connection string. Must name a non-superuser role (RLS applies only to it).
     pub database_url: String,
     pub pool_size: usize,
-    /// `http://host:port`. Plain HTTP only (ADR-0002).
-    pub s3_endpoint: String,
-    pub s3_region: String,
-    pub s3_access_key: String,
-    pub s3_secret_key: String,
-    pub s3_bucket: String,
+    pub blobs: BlobSettings,
     pub jwt_secret: Vec<u8>,
-    /// Required `iss` claim. Optional. See ADR-0009.
-    pub jwt_issuer: Option<String>,
+    /// Required `iss` claim. See ADR-0009.
+    pub jwt_issuer: String,
 }
 
 // Redact secrets so a stray `{:?}` cannot leak them into logs.
@@ -47,12 +86,9 @@ impl fmt::Debug for ServiceConfig {
         f.debug_struct("ServiceConfig")
             .field("database_url", &"<redacted>")
             .field("pool_size", &self.pool_size)
-            .field("s3_endpoint", &self.s3_endpoint)
-            .field("s3_region", &self.s3_region)
-            .field("s3_access_key", &"<redacted>")
-            .field("s3_secret_key", &"<redacted>")
-            .field("s3_bucket", &self.s3_bucket)
+            .field("blobs", &self.blobs)
             .field("jwt_secret", &"<redacted>")
+            .field("jwt_issuer", &self.jwt_issuer)
             .finish()
     }
 }
@@ -80,11 +116,57 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
+/// A variable's value, or None if it is unset or empty.
+fn present(get: &impl Fn(&str) -> Option<String>, name: &str) -> Option<String> {
+    get(name).filter(|s| !s.is_empty())
+}
+
+/// Read blob storage settings. Used by the server and by `sweep`, which needs no JWT settings.
+pub fn blobs_from_lookup(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<BlobSettings, ConfigError> {
+    let s3_set = S3_VARS.iter().any(|v| present(&get, v).is_some());
+    if let Some(dir) = present(&get, "TPT_BLOB_DIR") {
+        if s3_set {
+            return Err(ConfigError::Invalid(
+                "TPT_BLOB_DIR",
+                "set either TPT_BLOB_DIR or the TPT_S3_* variables, not both".into(),
+            ));
+        }
+        return Ok(BlobSettings::Dir(PathBuf::from(dir)));
+    }
+
+    let missing: Vec<&'static str> = S3_VARS
+        .iter()
+        .copied()
+        .filter(|v| present(&get, v).is_none())
+        .collect();
+    if !missing.is_empty() {
+        return Err(ConfigError::Partial { missing });
+    }
+    let endpoint = present(&get, "TPT_S3_ENDPOINT").expect("checked above");
+    if !endpoint.starts_with("http://") {
+        return Err(ConfigError::Invalid(
+            "TPT_S3_ENDPOINT",
+            "must be http:// (TLS terminates at the ingress; ADR-0002)".into(),
+        ));
+    }
+    Ok(BlobSettings::S3 {
+        endpoint,
+        region: present(&get, "TPT_S3_REGION").unwrap_or_else(|| "us-east-1".to_string()),
+        access_key: present(&get, "TPT_S3_ACCESS_KEY").expect("checked above"),
+        secret_key: present(&get, "TPT_S3_SECRET_KEY").expect("checked above"),
+        bucket: present(&get, "TPT_S3_BUCKET").expect("checked above"),
+    })
+}
+
 /// Read configuration through `get`, which returns `None` for unset variables.
 pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
     let bind = get("TPT_BIND").unwrap_or_else(|| "0.0.0.0:8080".to_string());
 
-    let any_set = SERVICE_VARS.iter().any(|v| get(v).is_some());
+    let any_set = CORE_VARS.iter().any(|v| present(&get, v).is_some())
+        || present(&get, "TPT_BLOB_DIR").is_some()
+        || S3_VARS.iter().any(|v| present(&get, v).is_some());
     if !any_set {
         return Ok(Config {
             bind,
@@ -92,20 +174,40 @@ pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, Confi
         });
     }
 
-    let missing: Vec<&'static str> = SERVICE_VARS
+    let missing: Vec<&'static str> = CORE_VARS
         .iter()
         .copied()
-        .filter(|v| get(v).is_none())
+        .filter(|v| present(&get, v).is_none())
         .collect();
     if !missing.is_empty() {
         return Err(ConfigError::Partial { missing });
     }
 
-    let jwt_secret = get("TPT_JWT_SECRET").expect("checked above").into_bytes();
+    // The issuer is required. Without it, a token signed with the shared secret by any other
+    // service would be accepted (ADR-0009).
+    let issuer = present(&get, "TPT_JWT_ISSUER").expect("checked above");
+    if issuer.to_ascii_uppercase().contains("REPLACE") {
+        return Err(ConfigError::Invalid(
+            "TPT_JWT_ISSUER",
+            "is still the placeholder from the manifest; set your project's issuer".into(),
+        ));
+    }
+
+    let jwt_secret = present(&get, "TPT_JWT_SECRET")
+        .expect("checked above")
+        .into_bytes();
     if jwt_secret.len() < MIN_JWT_SECRET_LEN {
         return Err(ConfigError::Invalid(
             "TPT_JWT_SECRET",
             format!("must be at least {MIN_JWT_SECRET_LEN} bytes"),
+        ));
+    }
+    // The deploy manifest ships this placeholder. A server started with it would accept
+    // tokens forged with a public value.
+    if jwt_secret.to_ascii_uppercase().starts_with(b"REPLACE") {
+        return Err(ConfigError::Invalid(
+            "TPT_JWT_SECRET",
+            "is still the placeholder from the manifest; set a real secret".into(),
         ));
     }
 
@@ -122,26 +224,16 @@ pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, Confi
         },
     };
 
-    let s3_endpoint = get("TPT_S3_ENDPOINT").expect("checked above");
-    if !s3_endpoint.starts_with("http://") {
-        return Err(ConfigError::Invalid(
-            "TPT_S3_ENDPOINT",
-            "must be http:// (TLS terminates at the ingress; ADR-0002)".into(),
-        ));
-    }
+    let blobs = blobs_from_lookup(&get)?;
 
     Ok(Config {
         bind,
         services: Some(ServiceConfig {
-            database_url: get("TPT_DATABASE_URL").expect("checked above"),
+            database_url: present(&get, "TPT_DATABASE_URL").expect("checked above"),
             pool_size,
-            s3_endpoint,
-            s3_region: get("TPT_S3_REGION").unwrap_or_else(|| "us-east-1".to_string()),
-            s3_access_key: get("TPT_S3_ACCESS_KEY").expect("checked above"),
-            s3_secret_key: get("TPT_S3_SECRET_KEY").expect("checked above"),
-            s3_bucket: get("TPT_S3_BUCKET").expect("checked above"),
+            blobs,
             jwt_secret,
-            jwt_issuer: get("TPT_JWT_ISSUER").filter(|s| !s.is_empty()),
+            jwt_issuer: issuer,
         }),
     })
 }
@@ -160,6 +252,7 @@ mod tests {
     }
 
     const SECRET: &str = "0123456789abcdef0123456789abcdef";
+    const ISSUER: &str = "https://issuer.example/auth/v1";
 
     fn full() -> Vec<(&'static str, &'static str)> {
         vec![
@@ -169,7 +262,17 @@ mod tests {
             ("TPT_S3_SECRET_KEY", "sk"),
             ("TPT_S3_BUCKET", "models"),
             ("TPT_JWT_SECRET", SECRET),
+            ("TPT_JWT_ISSUER", ISSUER),
         ]
+    }
+
+    fn with_dir() -> Vec<(&'static str, &'static str)> {
+        let mut vars: Vec<_> = full()
+            .into_iter()
+            .filter(|(k, _)| !k.starts_with("TPT_S3_"))
+            .collect();
+        vars.push(("TPT_BLOB_DIR", "C:/data/blobs"));
+        vars
     }
 
     #[test]
@@ -184,20 +287,110 @@ mod tests {
         let cfg = from_lookup(lookup(&full())).unwrap();
         let s = cfg.services.unwrap();
         assert_eq!(s.pool_size, 8);
-        assert_eq!(s.s3_region, "us-east-1");
         assert_eq!(s.jwt_secret, SECRET.as_bytes());
-        assert_eq!(s.jwt_issuer, None);
+        assert_eq!(s.jwt_issuer, ISSUER);
+        match s.blobs {
+            BlobSettings::S3 { region, bucket, .. } => {
+                assert_eq!(region, "us-east-1");
+                assert_eq!(bucket, "models");
+            }
+            other => panic!("expected S3, got {other:?}"),
+        }
     }
 
     #[test]
-    fn issuer_is_read_when_set() {
+    fn directory_blob_store_needs_no_s3_settings() {
+        let cfg = from_lookup(lookup(&with_dir())).unwrap();
+        let s = cfg.services.unwrap();
+        assert_eq!(s.blobs, BlobSettings::Dir(PathBuf::from("C:/data/blobs")));
+    }
+
+    #[test]
+    fn directory_and_s3_together_are_refused() {
+        let mut vars = with_dir();
+        vars.push(("TPT_S3_BUCKET", "models"));
+        assert!(matches!(
+            from_lookup(lookup(&vars)),
+            Err(ConfigError::Invalid("TPT_BLOB_DIR", _))
+        ));
+    }
+
+    #[test]
+    fn issuer_is_required_when_services_are_configured() {
         let mut vars = full();
-        vars.push(("TPT_JWT_ISSUER", "https://issuer.example/auth/v1"));
-        let s = from_lookup(lookup(&vars)).unwrap().services.unwrap();
+        vars.retain(|(k, _)| *k != "TPT_JWT_ISSUER");
+        match from_lookup(lookup(&vars)) {
+            Err(ConfigError::Partial { missing }) => assert_eq!(missing, vec!["TPT_JWT_ISSUER"]),
+            other => panic!("expected Partial, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn placeholder_issuer_from_the_manifest_is_refused() {
+        let mut vars = full();
+        vars.retain(|(k, _)| *k != "TPT_JWT_ISSUER");
+        vars.push(("TPT_JWT_ISSUER", "https://REPLACE-ME.supabase.co/auth/v1"));
+        assert!(matches!(
+            from_lookup(lookup(&vars)),
+            Err(ConfigError::Invalid("TPT_JWT_ISSUER", _))
+        ));
+    }
+
+    #[test]
+    fn placeholder_secret_from_the_manifest_is_refused() {
+        let mut vars = full();
+        vars.retain(|(k, _)| *k != "TPT_JWT_SECRET");
+        vars.push(("TPT_JWT_SECRET", "REPLACE_ME_WITH_AT_LEAST_32_RANDOM_BYTES"));
+        assert!(matches!(
+            from_lookup(lookup(&vars)),
+            Err(ConfigError::Invalid("TPT_JWT_SECRET", _))
+        ));
+    }
+
+    #[test]
+    fn sweeper_needs_only_the_blob_settings() {
+        // No JWT secret, no issuer, no app database URL.
+        let vars = [
+            ("TPT_S3_ENDPOINT", "http://minio:9000"),
+            ("TPT_S3_ACCESS_KEY", "ak"),
+            ("TPT_S3_SECRET_KEY", "sk"),
+            ("TPT_S3_BUCKET", "models"),
+        ];
+        match blobs_from_lookup(lookup(&vars)).unwrap() {
+            BlobSettings::S3 { bucket, region, .. } => {
+                assert_eq!(bucket, "models");
+                assert_eq!(region, "us-east-1");
+            }
+            other => panic!("expected S3, got {other:?}"),
+        }
         assert_eq!(
-            s.jwt_issuer.as_deref(),
-            Some("https://issuer.example/auth/v1")
+            blobs_from_lookup(lookup(&[("TPT_BLOB_DIR", "/tmp/b")])).unwrap(),
+            BlobSettings::Dir(PathBuf::from("/tmp/b"))
         );
+    }
+
+    #[test]
+    fn sweeper_refuses_https_and_missing_keys() {
+        let https = [
+            ("TPT_S3_ENDPOINT", "https://s3.example.com"),
+            ("TPT_S3_ACCESS_KEY", "ak"),
+            ("TPT_S3_SECRET_KEY", "sk"),
+            ("TPT_S3_BUCKET", "models"),
+        ];
+        assert!(matches!(
+            blobs_from_lookup(lookup(&https)),
+            Err(ConfigError::Invalid("TPT_S3_ENDPOINT", _))
+        ));
+        let no_key = [
+            ("TPT_S3_ENDPOINT", "http://minio:9000"),
+            ("TPT_S3_BUCKET", "models"),
+        ];
+        match blobs_from_lookup(lookup(&no_key)) {
+            Err(ConfigError::Partial { missing }) => {
+                assert_eq!(missing, vec!["TPT_S3_ACCESS_KEY", "TPT_S3_SECRET_KEY"])
+            }
+            other => panic!("expected Partial, got {other:?}"),
+        }
     }
 
     #[test]

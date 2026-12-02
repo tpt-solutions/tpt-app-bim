@@ -214,6 +214,7 @@ mod tests {
             updated_at: "2026-01-01T00:00:00Z".into(),
             description: Some("Two elements overlap.".into()),
             bcf_guid: Some("topic-1".into()),
+            viewpoint: None,
         }
     }
 

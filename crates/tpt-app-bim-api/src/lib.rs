@@ -6,12 +6,15 @@
 //! - [`ifc`]: parse and summarize an uploaded IFC file via tpt-c-ifc.
 //! - [`payload`]: nanojson payloads.
 
+pub mod analysis;
 pub mod bcf;
 pub mod clash;
+pub mod clash_queue;
 pub mod gltf;
 pub mod handler;
 pub mod ifc;
 pub mod payload;
 pub mod store;
 
+pub use clash_queue::{requeue_unfinished_clashes, run_worker, ClashJob, ClashQueue};
 pub use handler::{handle, Services, Unconfigured, DEFAULT_MAX_UPLOAD_BYTES};

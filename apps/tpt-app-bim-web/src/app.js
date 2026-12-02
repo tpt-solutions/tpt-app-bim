@@ -8,6 +8,7 @@ import h from "solid-js/h";
 import { api, ApiError } from "./api.js";
 import { previewIfc } from "./wasm.js";
 import { ViewPanel } from "./viewpanel.js";
+import { IssuesPanel } from "./issues.js";
 
 /** @param {unknown} e */
 function describe(e) {
@@ -256,6 +257,7 @@ export function App() {
           h("p", { class: "muted" }, "No models yet."),
         ),
         h(ViewPanel, { token: () => token(), model: () => viewing() }),
+        h(IssuesPanel, { token: () => token(), project: () => selected() }),
       ),
     ),
 

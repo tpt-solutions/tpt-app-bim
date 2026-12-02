@@ -68,6 +68,34 @@ export const api = {
   modelGltf: (token, projectId, modelId) =>
     call(`/api/v1/projects/${projectId}/models/${modelId}/gltf`, { token }),
 
+  /** @param {string} token @param {string} projectId */
+  listIssues: (token, projectId) => call(`/api/v1/projects/${projectId}/issues`, { token }),
+
+  /**
+   * @param {string} token @param {string} projectId @param {string} title
+   * @param {object | null} [viewpoint] the view it was raised from (camera, section, selection)
+   */
+  createIssue: (token, projectId, title, viewpoint = null) =>
+    call(`/api/v1/projects/${projectId}/issues`, {
+      method: "POST",
+      token,
+      body: JSON.stringify(viewpoint ? { title, viewpoint } : { title }),
+      contentType: "application/json",
+    }),
+
+  /**
+   * Partial update. Only the given fields change.
+   * @param {string} token @param {string} projectId @param {string} issueId
+   * @param {{ title?: string, status?: string, assigned_to?: string | null }} fields
+   */
+  patchIssue: (token, projectId, issueId, fields) =>
+    call(`/api/v1/projects/${projectId}/issues/${issueId}`, {
+      method: "PATCH",
+      token,
+      body: JSON.stringify(fields),
+      contentType: "application/json",
+    }),
+
   /** @param {string} token @param {string} projectId @param {Blob} file */
   uploadModel: (token, projectId, file) =>
     call(`/api/v1/projects/${projectId}/models`, {

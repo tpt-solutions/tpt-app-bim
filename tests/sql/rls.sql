@@ -10,10 +10,35 @@ DO $$ BEGIN
     END IF;
 END $$;
 GRANT SELECT, INSERT, UPDATE, DELETE ON projects, models, clash_checks, issues TO tpt_app;
+GRANT SELECT, INSERT, UPDATE, DELETE ON clash_approvals TO tpt_app;
+GRANT EXECUTE ON FUNCTION recover_unfinished_clash_checks() TO tpt_app;
+-- The owner must be able to SET ROLE tpt_app below. A non-superuser owner needs this grant.
+GRANT tpt_app TO CURRENT_USER;
 
+-- The owner is not a superuser in production, so RLS applies to these inserts too: each
+-- insert sets the tenant it writes for.
+SELECT set_config('app.tenant_id', '00000000-0000-0000-0000-000000000001', false);
 INSERT INTO projects (id, name, tenant_id) VALUES
-    ('00000000-0000-0000-0000-00000000000a', 'T1 project', '00000000-0000-0000-0000-000000000001'),
+    ('00000000-0000-0000-0000-00000000000a', 'T1 project', '00000000-0000-0000-0000-000000000001');
+SELECT set_config('app.tenant_id', '00000000-0000-0000-0000-000000000002', false);
+INSERT INTO projects (id, name, tenant_id) VALUES
     ('00000000-0000-0000-0000-00000000000b', 'T2 project', '00000000-0000-0000-0000-000000000002');
+SELECT set_config('app.tenant_id', '', false);
+
+-- Clash checks for the recovery function (migration 0009): two unfinished, one finished.
+SELECT set_config('app.tenant_id', '00000000-0000-0000-0000-000000000001', false);
+INSERT INTO clash_checks (id, project_id, status, created_at) VALUES
+    ('00000000-0000-0000-0000-0000000000e1', '00000000-0000-0000-0000-00000000000a', 'pending', now() - interval '2 minutes'),
+    ('00000000-0000-0000-0000-0000000000e2', '00000000-0000-0000-0000-00000000000a', 'completed', now() - interval '1 minute');
+SELECT set_config('app.tenant_id', '00000000-0000-0000-0000-000000000002', false);
+INSERT INTO clash_checks (id, project_id, status, created_at) VALUES
+    ('00000000-0000-0000-0000-0000000000e3', '00000000-0000-0000-0000-00000000000b', 'running', now());
+-- One clash approval for tenant 1 (migration 0010).
+SELECT set_config('app.tenant_id', '00000000-0000-0000-0000-000000000001', false);
+INSERT INTO clash_approvals (project_id, a_element, b_element, reason, approved_by) VALUES
+    ('00000000-0000-0000-0000-00000000000a', '00000000-0000-0000-0000-0000000000f1',
+     '00000000-0000-0000-0000-0000000000f2', 'by design', '00000000-0000-0000-0000-0000000000ee');
+SELECT set_config('app.tenant_id', '', false);
 
 SET ROLE tpt_app;
 
@@ -60,6 +85,30 @@ BEGIN
         RAISE EXCEPTION 'invalid issue status accepted';
     EXCEPTION WHEN check_violation THEN NULL;
     END;
+
+    -- 7. Recovery: the function returns the unfinished checks of every tenant, and only those,
+    -- while direct reads with no tenant set still see nothing.
+    PERFORM set_config('app.tenant_id', '', true);
+    SELECT count(*) INTO n FROM clash_checks;
+    IF n <> 0 THEN RAISE EXCEPTION 'unset tenant sees % clash checks, expected 0', n; END IF;
+    SELECT count(*) INTO n FROM recover_unfinished_clash_checks();
+    IF n <> 2 THEN RAISE EXCEPTION 'recovery returned % checks, expected 2 unfinished', n; END IF;
+    SELECT count(*) INTO n FROM recover_unfinished_clash_checks()
+        WHERE clash_id = '00000000-0000-0000-0000-0000000000e2';
+    IF n <> 0 THEN RAISE EXCEPTION 'recovery returned a completed check'; END IF;
+    SELECT count(*) INTO n FROM recover_unfinished_clash_checks()
+        WHERE clash_id = '00000000-0000-0000-0000-0000000000e3'
+          AND tenant_uuid = '00000000-0000-0000-0000-000000000002'
+          AND project_uuid = '00000000-0000-0000-0000-00000000000b';
+    IF n <> 1 THEN RAISE EXCEPTION 'recovery did not return tenant 2 check with its tenant'; END IF;
+
+    -- 8. Approvals (migration 0010): tenant 2 cannot see tenant 1's approval, tenant 1 can.
+    PERFORM set_config('app.tenant_id', '00000000-0000-0000-0000-000000000002', true);
+    SELECT count(*) INTO n FROM clash_approvals;
+    IF n <> 0 THEN RAISE EXCEPTION 'tenant 2 sees % foreign approvals', n; END IF;
+    PERFORM set_config('app.tenant_id', '00000000-0000-0000-0000-000000000001', true);
+    SELECT count(*) INTO n FROM clash_approvals;
+    IF n <> 1 THEN RAISE EXCEPTION 'tenant 1 sees % approvals, expected 1', n; END IF;
 
     RAISE NOTICE 'RLS and constraint checks passed';
 END $$;

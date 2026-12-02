@@ -4,14 +4,22 @@
 //! Configuration is read from the environment (see `config.rs`). Without
 //! service variables the server still answers `/health`, and model routes
 //! return 503. TLS terminates at the ingress/load balancer (docs/adr/0002).
+//!
+//! Subcommands: `migrate`, `sweep`, and `dev-token` (prints a test token for local use).
 
+mod blob_dir;
 mod config;
 #[cfg(test)]
 mod e2e;
 mod services;
 mod sweep;
 
-use std::{convert::Infallible, io, sync::Arc};
+use std::{
+    convert::Infallible,
+    io,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
 
 use bytes::Bytes;
 use http_body_util::Full;
@@ -24,7 +32,7 @@ use services::AppServices;
 use tpt_app_bim_persist::migrate::{self, MIGRATIONS};
 
 /// `tpt-app-bim-server sweep`: remove pending models older than the grace period, with their blobs.
-/// Uses `TPT_SWEEP_DATABASE_URL` (a BYPASSRLS role, ADR-0008) and the object store settings.
+/// Uses `TPT_SWEEP_DATABASE_URL` (a BYPASSRLS role, ADR-0008) and the blob store settings.
 /// `TPT_SWEEP_GRACE_SECS` defaults to 3600 and must be at least 300.
 async fn run_sweep() -> io::Result<()> {
     let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_string());
@@ -37,31 +45,19 @@ async fn run_sweep() -> io::Result<()> {
                 invalid("TPT_SWEEP_GRACE_SECS must be an integer of at least 300")
             })?,
         };
-    let cfg =
-        config::from_lookup(|k| std::env::var(k).ok()).map_err(|e| invalid(&e.to_string()))?;
-    let s = cfg
-        .services
-        .ok_or_else(|| invalid("object store settings are required for `sweep`"))?;
+    // Only the blob store settings: the sweeper's pod must not hold the JWT secret.
+    let settings = config::blobs_from_lookup(|k| std::env::var(k).ok())
+        .map_err(|e| invalid(&e.to_string()))?;
+    let blobs = services::build_blobs(&settings).map_err(|e| io::Error::other(e.to_string()))?;
 
     let pg: tokio_postgres::Config = url
         .parse()
         .map_err(|e: tokio_postgres::Error| io::Error::other(format!("sweep database URL: {e}")))?;
     let pool =
         tpt_app_bim_persist::postgres::pool(pg, 2).map_err(|e| io::Error::other(e.to_string()))?;
-    let store = tpt_app_bim_persist::object_store::ObjectStore::new(
-        tpt_app_bim_persist::object_store::ObjectStoreConfig {
-            endpoint: s.s3_endpoint,
-            region: s.s3_region,
-            credentials: tpt_app_bim_persist::sigv4::Credentials::new(
-                s.s3_access_key,
-                s.s3_secret_key,
-            ),
-        },
-    )
-    .map_err(|e| io::Error::other(e.to_string()))?;
-
     let db = tpt_app_bim_persist::postgres::Db::new(pool);
-    let report = sweep::run(&db, &store, &s.s3_bucket, grace)
+
+    let report = sweep::run(&db, &blobs, grace)
         .await
         .map_err(|e| io::Error::other(e.to_string()))?;
     eprintln!(
@@ -106,11 +102,71 @@ async fn run_migrations() -> io::Result<()> {
     Ok(())
 }
 
+/// Default identities for `dev-token`: one tenant and one user, both fixed so local data stays
+/// attached to the same owner across restarts.
+const DEV_TENANT: &str = "11111111-1111-4111-8111-111111111111";
+const DEV_USER: &str = "22222222-2222-4222-8222-222222222222";
+
+/// True for the 8-4-4-4-12 hex form the API accepts for ids.
+fn is_uuid_text(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('-').collect();
+    let lens = [8, 4, 4, 4, 12];
+    parts.len() == 5
+        && parts
+            .iter()
+            .zip(lens)
+            .all(|(p, n)| p.len() == n && p.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+/// `tpt-app-bim-server dev-token [tenant] [user]`: print an HS256 token for local testing.
+/// Reads `TPT_JWT_SECRET` and `TPT_JWT_ISSUER`, which must match the running server. The token
+/// is valid for 24 hours. It is a development aid: anyone who has the secret can mint tokens
+/// anyway, so this adds no new power.
+fn run_dev_token(args: &[String]) -> io::Result<()> {
+    let invalid = |msg: &str| io::Error::new(io::ErrorKind::InvalidInput, msg.to_string());
+    let tenant = args.first().map(String::as_str).unwrap_or(DEV_TENANT);
+    let user = args.get(1).map(String::as_str).unwrap_or(DEV_USER);
+    if !is_uuid_text(tenant) || !is_uuid_text(user) {
+        return Err(invalid("tenant and user must be UUIDs"));
+    }
+    let secret = std::env::var("TPT_JWT_SECRET")
+        .map_err(|_| invalid("TPT_JWT_SECRET must be set for `dev-token`"))?;
+    if secret.len() < config::MIN_JWT_SECRET_LEN {
+        return Err(invalid("TPT_JWT_SECRET is too short"));
+    }
+    let issuer = std::env::var("TPT_JWT_ISSUER")
+        .map_err(|_| invalid("TPT_JWT_ISSUER must be set for `dev-token`"))?;
+    // The issuer goes into the JSON as-is, so refuse characters that would need escaping.
+    if issuer.is_empty()
+        || issuer
+            .bytes()
+            .any(|b| b == b'"' || b == b'\\' || b.is_ascii_control())
+    {
+        return Err(invalid(
+            "TPT_JWT_ISSUER contains characters this command cannot embed",
+        ));
+    }
+    let exp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|e| io::Error::other(e.to_string()))?
+        .as_secs()
+        + 24 * 3600;
+    let payload =
+        format!(r#"{{"sub":"{user}","tenant_id":"{tenant}","iss":"{issuer}","exp":{exp}}}"#);
+    println!(
+        "{}",
+        tpt_app_bim_auth::sign_hs256(&payload, secret.as_bytes())
+    );
+    Ok(())
+}
+
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
-    match std::env::args().nth(1).as_deref() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    match args.first().map(String::as_str) {
         Some("migrate") => return run_migrations().await,
         Some("sweep") => return run_sweep().await,
+        Some("dev-token") => return run_dev_token(&args[1..]),
         _ => {}
     }
 
@@ -120,9 +176,23 @@ async fn main() -> io::Result<()> {
     let services: Option<Arc<AppServices>> = match &cfg.services {
         None => None,
         Some(s) => {
-            let built = services::build(s)
+            let (built, jobs) = services::build(s)
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
-            Some(Arc::new(built))
+            built
+                .verify_app_role()
+                .await
+                .map_err(|e| io::Error::new(io::ErrorKind::PermissionDenied, e))?;
+            let built = Arc::new(built);
+            tokio::spawn(tpt_app_bim_api::run_worker(built.clone(), jobs));
+            // Checks left unfinished by a previous run go back on the queue (ADR-0013). A
+            // failure here is logged, not fatal: the server still serves, and the checks can be
+            // requeued on the next start.
+            match tpt_app_bim_api::requeue_unfinished_clashes(built.as_ref()).await {
+                Ok(0) => {}
+                Ok(n) => eprintln!("requeued {n} unfinished clash check(s)"),
+                Err(e) => eprintln!("could not requeue unfinished clash checks: {e}"),
+            }
+            Some(built)
         }
     };
 

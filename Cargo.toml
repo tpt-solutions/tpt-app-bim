@@ -54,3 +54,4 @@ zip = { version = "9.9", default-features = false, features = ["deflate-flate2"]
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 tpt-c-gltf = { git = "https://github.com/tpt-solutions/tpt-construction.git", rev = "ec0a478c507fcd9002b46784048402a2bad2ea7b", version = "0.1.0" }
 tpt-c-geometry = { git = "https://github.com/tpt-solutions/tpt-construction.git", rev = "ec0a478c507fcd9002b46784048402a2bad2ea7b", version = "0.1.0" }
+tpt-c-verify = { git = "https://github.com/tpt-solutions/tpt-construction.git", rev = "ec0a478c507fcd9002b46784048402a2bad2ea7b", version = "0.1.0" }

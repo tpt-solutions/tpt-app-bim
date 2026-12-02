@@ -28,12 +28,13 @@ Decided in the follow-up round (recommendations applied; reversible):
 
 Still open:
 - [x] JWT issuer: Supabase Auth, with a tenant claim added by an auth hook. `TPT_JWT_ISSUER` checks the `iss` claim. Recommended default, so it is marked as a default: the Supabase signing scheme is not yet verified (ADR-0009)
-- [ ] Verify the Supabase signing scheme before go-live; asymmetric keys would need a new verifier (ADR-0009, ADR-0006)
+- [?] Verify the Supabase signing scheme before go-live. Researched (ADR-0009): new projects may use asymmetric keys, which the HS256 verifier refuses. The project's key type is needed from the dashboard. The public key must come from configuration, not a JWKS fetch (no in-process TLS)
 - [x] tpt-construction consumed as a git dependency pinned to `ec0a478` (published master; was `65bdf5d`), with `allow-git` in `deny.toml` (ADR-0007). Its sibling checkout has unpushed commits, so it is not used
 - [x] Engine pin updated to `ec0a478` after the owner pushed. It includes the glTF mesh export (`export_meshes`) and the IFC element meshes (`element_meshes`)
 - [x] Neutral model is not persisted in Phase 1. The stored IFC is the source of truth, and the neutral model is re-derived with `tpt-c-ifc::to_model` when needed. No serializer is needed, so the serde question (ADR-0003) does not block anything. Caching it is a later optimization
 - [?] Offline/edge sync (`rusqlite` + CRDT via `tpt-c-sync`): not scheduled in the spec's milestones
 - [?] MinIO for the integration test: no instance is available here yet
+- [x] Requeue clash checks left `pending`/`running` by a restart. Decided: a SECURITY DEFINER function plus an owner-only read policy (migration 0009), not the sweeper role. Built and tested (ADR-0013)
 
 ---
 
@@ -111,7 +112,7 @@ Deliverable: workspace scaffolded, `tpt-app-bim-api` serves IFC upload + list, P
 
 ### 1.3 Auth
 - [x] [?→decided] Signing algorithm: HS256 (ADR-0006)
-- [ ] [?] Token issuer (Supabase Auth / own / external IdP) — open
+- [x] Token issuer: Supabase Auth, with a tenant claim from an auth hook (decided, see Decisions Log and ADR-0009)
 - [x] `tpt-app-bim-auth`: HS256 verifier, `hmac`/`sha2`, nanojson claims. Rejects `none` and any non-HS256 `alg`. Signature checked in constant time (`verify_slice`). Checks `exp`, required `sub` and `tenant_id`, and optional issuer
 - [x] Verified against the jwt.io reference signature, plus 11 more tests (wrong secret, tampering, expiry, missing claims, issuer, malformed input, base64url, redaction)
 - [x] Size limit: tokens over 8 KiB are rejected before decoding
@@ -175,14 +176,14 @@ Deliverable: TypeScript shell, WASM bindings, WebGL viewer, element selection.
 
 ### 2.3 glTF and viewer
 - [x] `GET /api/v1/projects/{pid}/models/{mid}/gltf`: IFC parsed on each request with tpt-c-ifc (`element_meshes`), written with tpt-c-gltf (`export_meshes`). Tenant-scoped. Tested with the engine's extruded-geometry sample
-- [ ] Cache the glTF (or the parsed meshes) instead of re-parsing on each request. Re-parsing blocks the server's single-threaded runtime for large files. Move this to a worker or cache (Phase 4)
+- [x] Cache the glTF instead of re-parsing on each request. A bounded in-process cache (16 entries, 256 MiB) keyed by object key, with the tenant check still run per request. Cache misses parse on a blocking thread. A separate worker is still open under Phase 4 performance
 - [x] Custom WebGL2 renderer consuming glTF (`apps/tpt-app-bim-web/src/viewer.js`, with `gltf.js` and `math.js`). Checked in headless Chrome against the real server: the model renders with per-category colour and lighting
 - [x] Orbit (drag), pan (right-drag or shift-drag), zoom (wheel)
 - [x] Element selection: colour-ID picking into an offscreen target. Checked: clicking a wall reports its name and category, and highlights it
 - [x] Section plane: a horizontal height cut (keeps z at or below the slider value). Checked in headless Chrome. Arbitrary planes are not built
 
 ### 2.4 Client-side parsing
-- [ ] Client-side IFC parse via WASM (preview path)
+- [x] Client-side IFC parse via WASM (preview path). `apps/tpt-app-bim-web/src/wasm.js` summarizes the file in the browser before upload
 
 ---
 
@@ -195,9 +196,9 @@ Deliverable: clash job queue, BCF issue UI, WebSocket sync, e2e clash→issue→
 - [x] `GET /clash-checks` (list), `GET /clash-checks/{cid}` (status), `GET /clash-checks/{cid}/results` (the pairs). Tenant-scoped, RLS over clash_checks
 - [x] Geometry from tpt-c-ifc `element_meshes`, triangle tests from tpt-c-geometry `detect_mesh_clashes`, on a blocking thread. Only cross-model pairs are reported. Tested with unit tests, handler tests, a database test, and a live run against the real object store
 - [x] Job lifecycle: pending while it runs, then completed or failed (spec §8). The status is written at each step
-- [ ] Job queue and separate workers. Checks run inside the request now. Spec §14 recommends separate workers via `tpt-swarm`. That crate does not exist at the pin, so use an in-process queue or a worker binary instead
+- [x] Job queue: in-process (`tpt-app-bim-api::clash_queue`). `POST /clash-checks` returns `202 pending`, one worker task runs jobs in order, and clients poll the status. A full queue returns `503 queue_full`. Requeuing after a restart is done (ADR-0013). Not done: a separate worker binary. Spec §14's `tpt-swarm` does not exist at the pin
 - [ ] Clash visualization in the viewer (highlight the pairs in the 3D panel)
-- [ ] Clash tolerance and result detail (overlap volume) from `tpt-c-geometry::detect_clashes`, which the mesh check does not return
+- [x] Clash tolerance and result detail. The tolerance is applied in the mesh check. Each pair reports `overlap_volume`, the bounding-box overlap computed with the engine's `detect_clashes`. It is approximate, not the mesh intersection volume
 
 ### 3.2 BCF issues
 - [x] `POST`, `GET` list and `PATCH` for issues under `/projects/{pid}/issues`. Tenant-scoped, with RLS over the issues table
@@ -210,7 +211,7 @@ Deliverable: clash job queue, BCF issue UI, WebSocket sync, e2e clash→issue→
 - [ ] Assignee must exist in a user directory. The directory does not exist yet
 - [ ] Comments and viewpoints (BCF topics have them; we store neither yet)
 - [ ] BCF issue creation from viewpoints (needs the viewer, Phase 2.3)
-- [ ] Issue UI: list, detail, status transitions (open | in_progress | resolved | closed)
+- [x] Issue UI: list, create, detail, status transitions (open | in_progress | resolved | closed). `apps/tpt-app-bim-web/src/issues.js`. Checked in headless Chrome against a mock API (create, list, PATCH on status change). Not yet checked against the real server and database. Title and assignee editing are not in the UI
 
 ### 3.3 WebSocket sync
 - [ ] `tpt-app-bim-sync` crate (tokio-tungstenite, MIT-only)
@@ -219,7 +220,7 @@ Deliverable: clash job queue, BCF issue UI, WebSocket sync, e2e clash→issue→
 - [ ] Reconnect and presence handling
 
 ### 3.4 End-to-end
-- [ ] e2e test: clash → issue → resolve
+- [x] e2e test: clash → issue → resolve. Handler-level, against fakes (`clash_to_issue_to_resolved_end_to_end`). Issues are not linked to clash checks in storage, so the test checks the steps in sequence plus the tenant boundary
 - [ ] e2e test harness in CI
 
 ---
@@ -234,21 +235,77 @@ Deliverable: perf for large models, security audit, docs, beta release.
 - [ ] Profiling and WASM size tuning
 
 ### 4.2 Security
-- [ ] Security audit of auth, tenancy and RLS policies
-- [ ] Dependency review (`cargo deny`, advisories)
-- [ ] Input limits on IFC upload size
+- [ ] Security audit of auth, tenancy and RLS policies. One read-only review done. No tenant bypass, auth bypass or SQL injection found. Findings:
+  - [x] Placeholder JWT secret from the manifest passed validation. Config now refuses `REPLACE*` secrets and issuers
+  - [x] `TPT_JWT_ISSUER` was optional, so any token signed with the shared secret was accepted. It is now required
+  - [x] The sweep CronJob mounted the app secret, including the JWT secret. It now reads only object store settings, and its secret holds only those keys
+  - [x] Parsing ran inline on the single runtime thread, so a large upload could stall `/health`. Upload summary and clash load now run on blocking threads
+  - [x] A misconfigured database role could silently disable RLS. The server now refuses to start as a superuser or BYPASSRLS role. It needs the database reachable at startup
+  - [ ] No connection cap, no header-read timeout, and uploads buffered in full (up to 256 MiB per request). Needs a concurrency limit and a lower or streamed upload cap
+  - [ ] `assigned_to` accepts any UUID, with no membership check. Needs the user directory
+  - [ ] Child routes ignore the project id in the path. No cross-tenant impact today
+  - [x] `result_key` is no longer returned in clash responses. Decided: hide it. The stored record keeps it for the results endpoint. The web app does not use it. Noted in docs/api/README.md
+  - [x] Pods set `automountServiceAccountToken: false`. A default-deny ingress policy for `tpt-app` admits only the ingress controller on 8080 (assumes namespace `ingress-nginx`). Not applied to a cluster
+- [ ] Network policy: MinIO is not covered yet, and egress is unrestricted
+  - [ ] Cross-tenant references (`clash_checks.model_*`) are checked in the handler, not by the database
+- [x] Dependency review: `cargo deny check` passes (advisories, bans, licenses, sources), run for this change
+- [x] Input limits on IFC upload size: 256 MiB cap, 413 above it (1.5). Clash requests are capped by the JSON body limit
 
 ### 4.3 Offline / edge (unscheduled in spec — [?] confirm placement)
 - [ ] [?] Full `rusqlite` edge schema and local store
 - [ ] [?] CRDT delta sync via `tpt-c-sync` when online
 
 ### 4.4 Docs and beta
-- [ ] Complete ADRs in `docs/adr/`
-- [ ] API reference in `docs/api/`
-- [ ] Deployment runbook
+- [x] Complete ADRs in `docs/adr/`. ADR-0011 (clash queue) and ADR-0012 (glTF cache) added for the decisions that had none
+- [x] API reference in `docs/api/`. Kept in step with the code: the clash queue (`202`) and `overlap_volume`
+- [x] Deployment runbook in `docs/runbook.md`. Written from the manifests; not yet checked against a cluster
 - [ ] Beta release tag and notes
 
 ---
+
+## Local desktop mode
+
+- [x] Whole app on one desktop: `scripts/local/desktop.ps1` starts a private PostgreSQL 18 cluster (port 5544), runs migrations, starts the server and the web dev server, and prints a test token. `-Stop` shuts it down. See `docs/local-desktop.md`
+- [x] Directory blob store (`TPT_BLOB_DIR`, `apps/tpt-app-bim-server/src/blob_dir.rs`) for local use in place of S3. Keys cannot leave the root
+- [x] `tpt-app-bim-server dev-token [tenant] [user]` prints a local HS256 test token from `TPT_JWT_SECRET` and `TPT_JWT_ISSUER`
+- [x] Verified on this machine: project, IFC upload, glTF, clash check (pending then completed, with overlap volumes), issue. Database and end-to-end tests pass against the local PostgreSQL
+- [ ] Migrations do not grant the app role privileges. The desktop script and the test harnesses grant them by hand, and the runbook now lists them (*Database grants*). Still open: a deployment step or a migration that applies them from one setting
+- [ ] The local launcher runs PostgreSQL with trust authentication on 127.0.0.1 only. Fine for a desktop, not for a shared host
+
+## Verified in this pass
+
+- [x] `tests/sql/rls.sql` runs as a non-superuser schema owner, as in production. It was failing for that owner (fixtures and `SET ROLE`), so CI, which runs it as a superuser, could not show RLS applied. The fixtures now set the tenant, and the owner is granted the app role
+- [x] Full workspace tests pass with the database enabled (`TPT_TEST_DATABASE_URL`, `TPT_TEST_APP_DATABASE_URL`) on PostgreSQL 18.1, including the new requeue test
+
+## Next: from the review
+
+Built in this pass (API and tests; see the ADRs for the decisions)
+
+- [x] Clash approvals (ADR-0016). `PUT`/`GET`/`DELETE .../clash-approvals`, and results carry `approved` and `approval_reason`. Keyed by the element pair, so it survives re-uploads
+  - [ ] Web app clash panel: list the pairs, approve with a reason, show approved pairs. The web app has no clash UI yet (see Phase 3.1, visualization)
+- [x] Issues keep the view they were raised from (ADR-0017). Optional `viewpoint` on `POST .../issues` (camera, section, selection), shown in the issue detail. A "Raise issue from this view" button in the 3D panel
+  - [ ] Element ids in glTF nodes. The engine's `export_meshes` writes only name and category, so selection is stored by name and category. Needs an engine change to write the element id in `extras`, then the viewpoint can hold ids
+  - [ ] Snapshot image for the viewpoint (a blob write and a larger request)
+  - [ ] BCF export of viewpoints. The engine's `BcfViewpoint` has only guid, description and snapshot, so the camera needs a richer writer (VisualizationInfo)
+- [x] Model revision diff (ADR-0015). `GET .../models/{base}/diff/{compare}`: added, removed, moved, renamed, by element id
+  - [ ] Web app view of the diff
+  - [ ] Cache the parsed elements (two parses per request today)
+- [x] Compliance over declarative rule sets (ADR-0014). `POST .../models/{mid}/compliance`, JSON rule sets with self-tests, example in `docs/rules/example-volume.json`. Replaces the plan to use `tpt-c-ids`: that crate is the identifier factory and does not read IDS
+  - [ ] IDS XML import, translating IDS facets to the engine's constraints
+  - [ ] A rule library: stored, reviewed rule sets, so a caller does not write samples on every request
+  - [ ] Web app view of the report
+
+Not started
+- [ ] Browser check of the new web pieces (viewpoint button and issue reload). The web app builds and its modules parse, but nothing has driven the page in a browser yet
+
+## Tooling and adoption
+
+- [x] `scripts/check.ps1`: runs the CI gates on Windows, in CI's order. Optional tools are skipped with an install hint (`-Strict` fails instead). Passes on this machine
+- [x] `.env.example`: every server variable, with defaults and limits checked against `config.rs`
+- [x] README: quick start for the desktop script and for the bare server; layout and dev commands corrected (the web app exists; the crates are not scaffolds)
+- [ ] Pre-commit hook running `cargo fmt --check` and the SPDX check
+- [ ] Seed command for demo data (projects, a sample model, a clash pair) so the viewer and clash UI can be shown in one step
+- [ ] Browser checks in CI (the web app has no tests in CI yet)
 
 ## Cross-cutting (ongoing)
 

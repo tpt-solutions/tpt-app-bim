@@ -80,6 +80,29 @@ export function ViewPanel(props) {
     viewer?.setSection(value);
   };
 
+  /** Open an issue that keeps this view: the camera, the section cut and the picked element (ADR-0017). */
+  async function raiseIssue() {
+    const v = viewer;
+    const model = props.model;
+    const token = props.token;
+    if (!v || !model || !token) return;
+    const title = window.prompt("Issue title", "")?.trim();
+    if (!title) return;
+    const element = picked();
+    const viewpoint = {
+      camera: { target: [...v.target], yaw: v.yaw, pitch: v.pitch, distance: v.dist },
+      section_height: v.section ? v.section.z : null,
+      selected: element ? [{ name: element.name, category: element.category }] : [],
+    };
+    try {
+      await api.createIssue(token, model.project_id, title, viewpoint);
+      setStatus(`Issue created: ${title}`);
+      window.dispatchEvent(new CustomEvent("tpt:issue-created", { detail: { projectId: model.project_id } }));
+    } catch (e) {
+      setStatus(describe(e));
+    }
+  }
+
   return h(
     "section",
     { class: "viewer-panel", hidden: () => !shown() },
@@ -110,6 +133,11 @@ export function ViewPanel(props) {
         "button",
         { class: "plain", disabled: () => z() === null, onClick: () => cut(null) },
         "Show all",
+      ),
+      h(
+        "button",
+        { disabled: () => !props.token || !props.model, onClick: raiseIssue },
+        "Raise issue from this view",
       ),
     ),
     h("p", { role: "status", class: "muted" }, () => status()),

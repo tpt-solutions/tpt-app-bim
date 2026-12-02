@@ -18,6 +18,7 @@ nanojson.workspace = true
 tpt-app-bim-auth.workspace = true
 tpt-c-bcf.workspace = true
 tpt-c-geometry.workspace = true
+tpt-c-verify.workspace = true
 tpt-c-gltf.workspace = true
 tokio.workspace = true
 zip.workspace = true

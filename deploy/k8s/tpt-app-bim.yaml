@@ -18,6 +18,9 @@ data:
   TPT_S3_ENDPOINT: "http://minio.storage.svc.cluster.local:9000"
   TPT_S3_REGION: "us-east-1"
   TPT_S3_BUCKET: "models"
+  # Required. Set this to the token issuer of your Supabase project. Until it is set, the
+  # server refuses to start with the placeholder. The server also refuses tokens from any other issuer.
+  TPT_JWT_ISSUER: "https://REPLACE-ME.supabase.co/auth/v1"
 ---
 apiVersion: v1
 kind: Secret
@@ -53,6 +56,7 @@ spec:
         tpt-app-bim/db-client: "true"
     spec:
       restartPolicy: Never
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -91,6 +95,7 @@ spec:
         app: tpt-app-bim-server
         tpt-app-bim/db-client: "true"
     spec:
+      automountServiceAccountToken: false
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001
@@ -149,6 +154,9 @@ metadata:
 type: Opaque
 stringData:
   TPT_SWEEP_DATABASE_URL: "postgres://tpt_sweeper@postgres.data.svc.cluster.local:5432/tpt"
+  # The sweeper needs the object store keys and nothing else. It does not get the JWT secret.
+  TPT_S3_ACCESS_KEY: "REPLACE_ME"
+  TPT_S3_SECRET_KEY: "REPLACE_ME"
 ---
 # Removes pending models left by interrupted uploads, with their blobs (see sweep.rs).
 apiVersion: batch/v1
@@ -168,6 +176,7 @@ spec:
             tpt-app-bim/db-client: "true"
         spec:
           restartPolicy: Never
+          automountServiceAccountToken: false
           securityContext:
             runAsNonRoot: true
             runAsUser: 10001
@@ -180,8 +189,6 @@ spec:
               envFrom:
                 - configMapRef:
                     name: tpt-app-bim-config
-                - secretRef:
-                    name: tpt-app-bim-secrets
                 - secretRef:
                     name: tpt-app-bim-sweep-secret
               securityContext:

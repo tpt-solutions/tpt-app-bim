@@ -960,6 +960,7 @@ dependencies = [
  "tpt-c-geometry",
  "tpt-c-gltf",
  "tpt-c-ifc",
+ "tpt-c-verify",
  "zip",
 ]
 
@@ -1053,6 +1054,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "tpt-c-events"
+version = "0.1.0"
+source = "git+https://github.com/tpt-solutions/tpt-construction.git?rev=ec0a478c507fcd9002b46784048402a2bad2ea7b#ec0a478c507fcd9002b46784048402a2bad2ea7b"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tpt-c-core",
+ "tpt-c-ids",
+ "uuid",
+]
+
+[[package]]
 name = "tpt-c-geometry"
 version = "0.1.0"
 source = "git+https://github.com/tpt-solutions/tpt-construction.git?rev=ec0a478c507fcd9002b46784048402a2bad2ea7b#ec0a478c507fcd9002b46784048402a2bad2ea7b"
@@ -1121,6 +1134,19 @@ version = "0.1.0"
 source = "git+https://github.com/tpt-solutions/tpt-construction.git?rev=ec0a478c507fcd9002b46784048402a2bad2ea7b#ec0a478c507fcd9002b46784048402a2bad2ea7b"
 dependencies = [
  "serde",
+]
+
+[[package]]
+name = "tpt-c-verify"
+version = "0.1.0"
+source = "git+https://github.com/tpt-solutions/tpt-construction.git?rev=ec0a478c507fcd9002b46784048402a2bad2ea7b#ec0a478c507fcd9002b46784048402a2bad2ea7b"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tpt-c-core",
+ "tpt-c-events",
+ "tpt-c-model",
 ]
 
 [[package]]
