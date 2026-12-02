@@ -184,3 +184,52 @@ pub trait IssueRepo: Send + Sync {
         patch: &IssuePatch,
     ) -> impl Future<Output = Result<IssueRecord, RepoError>> + Send;
 }
+
+/// A clash check as the API sees it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClashRecord {
+    pub id: String,
+    pub project_id: String,
+    /// One of pending, running, completed, failed.
+    pub status: String,
+    pub result_key: Option<String>,
+    pub model_a: String,
+    pub model_b: String,
+    pub tolerance: f64,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub completed_at: Option<String>,
+}
+
+/// Clash check repository port. Every call is scoped to one tenant.
+pub trait ClashRepo: Send + Sync {
+    /// Fails with `NotVisible` if the project is not the tenant's.
+    fn create(
+        &self,
+        tenant: &str,
+        id: &str,
+        project_id: &str,
+        model_a: &str,
+        model_b: &str,
+        tolerance: f64,
+    ) -> impl Future<Output = Result<ClashRecord, RepoError>> + Send;
+    /// Fails with `NotVisible` if the check does not exist or is not the tenant's.
+    fn set_status(
+        &self,
+        tenant: &str,
+        id: &str,
+        status: &str,
+        result_key: Option<&str>,
+        error: Option<&str>,
+    ) -> impl Future<Output = Result<ClashRecord, RepoError>> + Send;
+    fn get(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<ClashRecord>, RepoError>> + Send;
+    fn list(
+        &self,
+        tenant: &str,
+        project_id: &str,
+    ) -> impl Future<Output = Result<Vec<ClashRecord>, RepoError>> + Send;
+}

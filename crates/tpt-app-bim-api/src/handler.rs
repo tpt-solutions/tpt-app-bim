@@ -36,6 +36,13 @@ pub const ISSUE_STATUSES: &[&str] = &["open", "in_progress", "resolved", "closed
 /// Longest issue title accepted, in characters.
 pub const MAX_ISSUE_TITLE_CHARS: usize = 200;
 
+use crate::clash;
+use crate::payload::{clashes_to_json, ClashCreate, ClashResponse};
+use crate::store::{ClashRecord, ClashRepo};
+
+/// Largest clash tolerance accepted, in metres.
+pub const MAX_CLASH_TOLERANCE_M: f64 = 1.0;
+
 /// Default upload cap. Override with [`Services::max_upload_bytes`].
 pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
 
@@ -53,12 +60,14 @@ pub trait Services: Send + Sync {
     type Models: ModelRepo;
     type Projects: ProjectRepo;
     type Issues: IssueRepo;
+    type Clashes: ClashRepo;
 
     fn validator(&self) -> &Validator;
     fn blobs(&self) -> &Self::Blobs;
     fn models(&self) -> &Self::Models;
     fn projects(&self) -> &Self::Projects;
     fn issues(&self) -> &Self::Issues;
+    fn clashes(&self) -> &Self::Clashes;
     /// A fresh id as a lowercase UUID string.
     fn new_id(&self) -> String;
     /// Current time, seconds since the Unix epoch.
@@ -77,6 +86,11 @@ impl Services for Unconfigured {
     type Models = Unconfigured;
     type Projects = Unconfigured;
     type Issues = Unconfigured;
+    type Clashes = Unconfigured;
+
+    fn clashes(&self) -> &Self::Clashes {
+        match *self {}
+    }
 
     fn issues(&self) -> &Self::Issues {
         match *self {}
@@ -128,6 +142,36 @@ impl ModelRepo for Unconfigured {
         match *self {}
     }
     async fn list(&self, _t: &str, _p: &str) -> Result<Vec<ModelRecord>, RepoError> {
+        match *self {}
+    }
+}
+
+impl ClashRepo for Unconfigured {
+    async fn create(
+        &self,
+        _t: &str,
+        _id: &str,
+        _p: &str,
+        _a: &str,
+        _b: &str,
+        _tol: f64,
+    ) -> Result<ClashRecord, RepoError> {
+        match *self {}
+    }
+    async fn set_status(
+        &self,
+        _t: &str,
+        _id: &str,
+        _s: &str,
+        _k: Option<&str>,
+        _e: Option<&str>,
+    ) -> Result<ClashRecord, RepoError> {
+        match *self {}
+    }
+    async fn get(&self, _t: &str, _id: &str) -> Result<Option<ClashRecord>, RepoError> {
+        match *self {}
+    }
+    async fn list(&self, _t: &str, _p: &str) -> Result<Vec<ClashRecord>, RepoError> {
         match *self {}
     }
 }
@@ -301,6 +345,53 @@ where
                 return unauthorized();
             };
             model_gltf(svc, &tenant, mid).await
+        }
+        (&Method::POST, ["api", "v1", "projects", pid, "clash-checks"]) => {
+            if !is_uuid(pid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            create_clash_check(svc, &tenant, pid, req.into_body()).await
+        }
+        (&Method::GET, ["api", "v1", "projects", pid, "clash-checks"]) => {
+            if !is_uuid(pid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            match svc.clashes().list(&tenant, pid).await {
+                Ok(records) => {
+                    let items: Vec<ClashResponse> =
+                        records.into_iter().map(clash_response).collect();
+                    json(StatusCode::OK, clashes_to_json(&items))
+                }
+                Err(e) => repo_error(e),
+            }
+        }
+        (&Method::GET, ["api", "v1", "projects", pid, "clash-checks", cid]) => {
+            if !is_uuid(pid) || !is_uuid(cid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            match svc.clashes().get(&tenant, cid).await {
+                Ok(Some(record)) => json(StatusCode::OK, clash_response(record).to_json()),
+                Ok(None) => error(StatusCode::NOT_FOUND, "not_found"),
+                Err(e) => repo_error(e),
+            }
+        }
+        (&Method::GET, ["api", "v1", "projects", pid, "clash-checks", cid, "results"]) => {
+            if !is_uuid(pid) || !is_uuid(cid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            clash_results(svc, &tenant, cid).await
         }
         _ => error(StatusCode::NOT_FOUND, "not_found"),
     }
@@ -898,6 +989,190 @@ async fn model_gltf<S: Services>(svc: &S, tenant: &str, model_id: &str) -> Respo
             eprintln!("gltf: model {model_id}: {e}");
             error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
         }
+    }
+}
+
+/// Start a clash check between two models of the project, run it, and store the result.
+/// The check runs inside this request, on a blocking thread. A job queue is the next step (todo.md).
+async fn create_clash_check<S, B>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    body: B,
+) -> Response<Full<Bytes>>
+where
+    S: Services,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let bytes = match read_body(body, MAX_JSON_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    let input = match ClashCreate::from_json(&bytes) {
+        Ok(i) => i,
+        Err(e) => return error_with(StatusCode::BAD_REQUEST, "invalid_body", &e.to_string()),
+    };
+    if !is_uuid(&input.model_a) || !is_uuid(&input.model_b) {
+        return error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_model_id",
+            "model ids must be UUIDs",
+        );
+    }
+    if input.model_a == input.model_b {
+        return error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "same_model",
+            "choose two different models",
+        );
+    }
+    let tolerance = input.tolerance.unwrap_or(0.0);
+    if !tolerance.is_finite() || !(0.0..=MAX_CLASH_TOLERANCE_M).contains(&tolerance) {
+        return error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_tolerance",
+            "tolerance must be between 0 and 1 metre",
+        );
+    }
+
+    let mut keys = Vec::with_capacity(2);
+    for model_id in [&input.model_a, &input.model_b] {
+        match svc.models().get(tenant, model_id).await {
+            Ok(Some(record)) if record.project_id == project_id => keys.push(record.object_key),
+            Ok(Some(_)) => {
+                return error_with(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "model_not_in_project",
+                    "both models must belong to this project",
+                );
+            }
+            Ok(None) => return error(StatusCode::NOT_FOUND, "not_found"),
+            Err(e) => return repo_error(e),
+        }
+    }
+
+    let id = svc.new_id();
+    if !is_uuid(&id) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    }
+    let record = match svc
+        .clashes()
+        .create(
+            tenant,
+            &id,
+            project_id,
+            &input.model_a,
+            &input.model_b,
+            tolerance,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return repo_error(e),
+    };
+
+    match run_clash(svc, tenant, &record, &keys).await {
+        Ok(record) => json(StatusCode::CREATED, clash_response(record).to_json()),
+        Err(msg) => {
+            eprintln!("clash {id} failed: {msg}");
+            // Record the failure, so the caller can see it later. The detail stays in the log.
+            let _ = svc
+                .clashes()
+                .set_status(
+                    tenant,
+                    &id,
+                    "failed",
+                    None,
+                    Some("the check could not be completed"),
+                )
+                .await;
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+    }
+}
+
+/// Read both models, run the check, store the result document, and mark the check completed.
+/// Any failure returns the reason as a string, for the log.
+async fn run_clash<S: Services>(
+    svc: &S,
+    tenant: &str,
+    record: &ClashRecord,
+    model_keys: &[String],
+) -> Result<ClashRecord, String> {
+    let mut sides = Vec::with_capacity(2);
+    for key in model_keys {
+        let bytes = svc.blobs().get(key).await.map_err(|BlobError(m)| m)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| format!("{key} is not UTF-8"))?;
+        sides.push(clash::load(text).map_err(|e| e.to_string())?);
+    }
+    let b = sides.pop().expect("two sides");
+    let a = sides.pop().expect("two sides");
+    let pairs = clash::detect(a, b, record.tolerance)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let result_key = format!(
+        "projects/{}/clash-checks/{}.json",
+        record.project_id, record.id
+    );
+    let document = clash::results_json(&pairs);
+    svc.blobs()
+        .put(&result_key, Bytes::from(document))
+        .await
+        .map_err(|BlobError(m)| m)?;
+    svc.clashes()
+        .set_status(tenant, &record.id, "completed", Some(&result_key), None)
+        .await
+        .map_err(|e| format!("{e:?}"))
+}
+
+/// The stored result document of a completed check.
+async fn clash_results<S: Services>(
+    svc: &S,
+    tenant: &str,
+    clash_id: &str,
+) -> Response<Full<Bytes>> {
+    let record = match svc.clashes().get(tenant, clash_id).await {
+        Ok(Some(r)) => r,
+        Ok(None) => return error(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => return repo_error(e),
+    };
+    if record.status != "completed" {
+        return error_with(
+            StatusCode::CONFLICT,
+            "not_completed",
+            &format!("check is {}", record.status),
+        );
+    }
+    let Some(key) = record.result_key else {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    };
+    match svc.blobs().get(&key).await {
+        Ok(bytes) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(bytes))
+            .expect("static response parts are valid"),
+        Err(BlobError(m)) => {
+            eprintln!("clash results {key}: {m}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+    }
+}
+
+fn clash_response(r: ClashRecord) -> ClashResponse {
+    ClashResponse {
+        id: r.id,
+        project_id: r.project_id,
+        status: r.status,
+        model_a: r.model_a,
+        model_b: r.model_b,
+        tolerance: r.tolerance,
+        error: r.error,
+        result_key: r.result_key,
+        created_at: r.created_at,
+        completed_at: r.completed_at,
     }
 }
 

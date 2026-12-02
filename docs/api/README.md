@@ -130,3 +130,22 @@ Reads a container and creates one issue per topic in a single transaction, retur
 Returns `200` with `model/gltf+json`: one glTF node per element that has geometry, with the element name, and its category in the node's `extras`. The file is parsed again on each request, from the stored IFC. Nothing is cached yet. The response is `404` for another tenant's model, and `500` if the stored file cannot be read. Such a 500 is logged, not described to the client.
 
 Elements without geometry (for example, many of the sample files) produce no nodes.
+
+## Clash checks
+
+A clash check compares two models of one project. It reports element pairs, one from each model, whose triangles intersect. Pairs within one model are not reported.
+
+### `POST /api/v1/projects/{pid}/clash-checks`
+Body: `{"model_a": "<model uuid>", "model_b": "<model uuid>", "tolerance": 0.05}`. `tolerance` is in metres, from 0 to 1, and defaults to 0. Both models must be in this project.
+
+The check runs inside the request, on a blocking thread. It returns `201` with the check. Its `status` is `completed`, or the request fails with `500` and the check is recorded as `failed`.
+
+Errors: `422 same_model`, `422 invalid_model_id`, `422 invalid_tolerance`, `422 model_not_in_project`, `400 invalid_body`, and `404` for a model in another tenant's project.
+
+### `GET /api/v1/projects/{pid}/clash-checks` and `GET .../clash-checks/{cid}`
+List the project's checks, or fetch one.
+
+### `GET /api/v1/projects/{pid}/clash-checks/{cid}/results`
+Returns `200` with `application/json`: `{"pairs": [...]}`. Each pair has `a_element`, `a_name`, `a_category`, `b_element`, `b_name`, `b_category` and `triangle_pairs`. Returns `409 not_completed` until the check has finished.
+
+Not built yet: a job queue. Checks currently run in the request, so a large comparison holds that request open.

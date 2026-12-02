@@ -957,6 +957,7 @@ dependencies = [
  "tokio",
  "tpt-app-bim-auth",
  "tpt-c-bcf",
+ "tpt-c-geometry",
  "tpt-c-gltf",
  "tpt-c-ifc",
  "zip",

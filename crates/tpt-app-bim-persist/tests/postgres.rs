@@ -211,6 +211,42 @@ async fn adapter_isolates_tenants() {
         .unwrap();
     assert_eq!(stored.len(), 2);
     assert_eq!(db.list_issues(TENANT_A, PROJECT).await.unwrap().len(), 3);
+    // Clash checks: pending until finished, then completed, and invisible across tenants.
+    const CLASH: &str = "00000000-0000-0000-0000-000000000050";
+    let pending = db
+        .create_clash(TENANT_A, CLASH, PROJECT, MODEL, MODEL, 0.05)
+        .await
+        .unwrap();
+    assert_eq!(pending.status, "pending");
+    assert_eq!(pending.completed_at, None);
+    assert!((pending.tolerance - 0.05).abs() < 1e-12);
+
+    let done = db
+        .set_clash_status(
+            TENANT_A,
+            CLASH,
+            "completed",
+            Some("projects/x/clash-checks/c.json"),
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("own check updates");
+    assert_eq!(done.status, "completed");
+    assert!(done.completed_at.is_some());
+    assert_eq!(
+        done.result_key.as_deref(),
+        Some("projects/x/clash-checks/c.json")
+    );
+
+    assert!(db.get_clash(TENANT_B, CLASH).await.unwrap().is_none());
+    assert!(db
+        .set_clash_status(TENANT_B, CLASH, "failed", None, Some("x"))
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(db.list_clashes(TENANT_A, PROJECT).await.unwrap().len(), 1);
+    assert!(db.list_clashes(TENANT_B, PROJECT).await.unwrap().is_empty());
 }
 
 async fn reset_schema(config: &Config) {

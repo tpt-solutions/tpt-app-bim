@@ -15,8 +15,8 @@ use http_body_util::{BodyExt, Full};
 use tpt_app_bim_api::{
     handle,
     store::{
-        BlobError, BlobStore, IssuePatch, IssueRecord, IssueRepo, ModelRecord, ModelRepo, NewIssue,
-        NewModel, ProjectRecord, ProjectRepo, RepoError,
+        BlobError, BlobStore, ClashRecord, ClashRepo, IssuePatch, IssueRecord, IssueRepo,
+        ModelRecord, ModelRepo, NewIssue, NewModel, ProjectRecord, ProjectRepo, RepoError,
     },
     Services, Unconfigured,
 };
@@ -68,6 +68,8 @@ struct FakeRepo {
     pending: Mutex<HashSet<String>>,
     /// (owning tenant, record)
     issues: Mutex<Vec<(String, IssueRecord)>>,
+    /// (owning tenant, record)
+    clashes: Mutex<Vec<(String, ClashRecord)>>,
 }
 
 impl FakeRepo {
@@ -212,6 +214,7 @@ impl Fake {
                 models: Mutex::new(Vec::new()),
                 pending: Mutex::new(HashSet::new()),
                 issues: Mutex::new(Vec::new()),
+                clashes: Mutex::new(Vec::new()),
             },
             ids: AtomicU64::new(1),
             max_upload: 64 * 1024 * 1024,
@@ -224,6 +227,11 @@ impl Services for Fake {
     type Models = FakeRepo;
     type Projects = FakeRepo;
     type Issues = FakeRepo;
+    type Clashes = FakeRepo;
+
+    fn clashes(&self) -> &FakeRepo {
+        &self.models
+    }
 
     fn issues(&self) -> &FakeRepo {
         &self.models
@@ -1355,4 +1363,219 @@ async fn gltf_export_reports_a_missing_stored_file_as_internal() {
         !json.contains("no object"),
         "internal detail leaked: {json}"
     );
+}
+
+impl ClashRepo for FakeRepo {
+    async fn create(
+        &self,
+        tenant: &str,
+        id: &str,
+        project_id: &str,
+        model_a: &str,
+        model_b: &str,
+        tolerance: f64,
+    ) -> Result<ClashRecord, RepoError> {
+        if !self.owns(tenant, project_id) {
+            return Err(RepoError::NotVisible);
+        }
+        let record = ClashRecord {
+            id: id.to_string(),
+            project_id: project_id.to_string(),
+            status: "pending".into(),
+            result_key: None,
+            model_a: model_a.to_string(),
+            model_b: model_b.to_string(),
+            tolerance,
+            error: None,
+            created_at: "2026-12-04T00:00:00Z".into(),
+            completed_at: None,
+        };
+        self.clashes
+            .lock()
+            .unwrap()
+            .push((tenant.to_string(), record.clone()));
+        Ok(record)
+    }
+
+    async fn set_status(
+        &self,
+        tenant: &str,
+        id: &str,
+        status: &str,
+        result_key: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<ClashRecord, RepoError> {
+        let mut clashes = self.clashes.lock().unwrap();
+        let (_, record) = clashes
+            .iter_mut()
+            .find(|(t, r)| t == tenant && r.id == id)
+            .ok_or(RepoError::NotVisible)?;
+        record.status = status.to_string();
+        if let Some(k) = result_key {
+            record.result_key = Some(k.to_string());
+        }
+        record.error = error.map(str::to_string);
+        if status == "completed" || status == "failed" {
+            record.completed_at = Some("2026-12-04T00:00:01Z".into());
+        }
+        Ok(record.clone())
+    }
+
+    async fn get(&self, tenant: &str, id: &str) -> Result<Option<ClashRecord>, RepoError> {
+        Ok(self
+            .clashes
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(t, r)| t == tenant && r.id == id)
+            .map(|(_, r)| r.clone()))
+    }
+
+    async fn list(&self, tenant: &str, project_id: &str) -> Result<Vec<ClashRecord>, RepoError> {
+        Ok(self
+            .clashes
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, r)| t == tenant && r.project_id == project_id)
+            .map(|(_, r)| r.clone())
+            .collect())
+    }
+}
+
+#[tokio::test]
+async fn clash_check_runs_and_stores_its_results() {
+    let svc = Fake::new();
+    let (_, a) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let (_, b) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let model_a = first_id(&a);
+    let model_b = first_id(&b);
+    let uri = format!("/api/v1/projects/{PROJECT_A}/clash-checks");
+    let body = format!(r#"{{"model_a":"{model_a}","model_b":"{model_b}","tolerance":0.05}}"#);
+    let (status, created) = send(
+        Some(&svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_A)),
+        body.into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(created.contains(r#""status":"completed""#), "{created}");
+    let id = first_id(&created);
+
+    let (status, results) = send(
+        Some(&svc),
+        Method::GET,
+        &format!("{uri}/{id}/results"),
+        Some(token(TENANT_A)),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{results}");
+    assert!(results.starts_with(r#"{"pairs":["#), "{results}");
+
+    let (_, list) = send(Some(&svc), Method::GET, &uri, Some(token(TENANT_A)), vec![]).await;
+    assert!(list.contains(&id), "{list}");
+    let (status, _) = send(
+        Some(&svc),
+        Method::GET,
+        &format!("{uri}/{id}"),
+        Some(token(TENANT_A)),
+        vec![],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn clash_check_refuses_bad_input_and_other_tenants() {
+    let svc = Fake::new();
+    let (_, a) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let model = first_id(&a);
+    let uri = format!("/api/v1/projects/{PROJECT_A}/clash-checks");
+    let other = "00000000-0000-4000-8000-0000000000ff";
+    let cases = [
+        (
+            format!(r#"{{"model_a":"{model}","model_b":"{model}"}}"#),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "same_model",
+        ),
+        (
+            format!(r#"{{"model_a":"{model}","model_b":"{other}"}}"#),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+        (
+            format!(r#"{{"model_a":"{model}","model_b":"not-a-uuid"}}"#),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_model_id",
+        ),
+        (
+            format!(r#"{{"model_a":"{model}","model_b":"{other}","tolerance":5}}"#),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_tolerance",
+        ),
+        (
+            r#"{"model_a":"x"}"#.to_string(),
+            StatusCode::BAD_REQUEST,
+            "invalid_body",
+        ),
+    ];
+    for (body, expected, code) in cases {
+        let (status, text) = send(
+            Some(&svc),
+            Method::POST,
+            &uri,
+            Some(token(TENANT_A)),
+            body.clone().into_bytes(),
+        )
+        .await;
+        assert_eq!(status, expected, "{body}: {text}");
+        assert!(text.contains(code), "{body}: {text}");
+    }
+
+    // Tenant B cannot start a check on A's model, and cannot see A's checks.
+    let (_, created) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let second = first_id(&created);
+    let body = format!(r#"{{"model_a":"{model}","model_b":"{second}"}}"#);
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &uri,
+        Some(token(TENANT_B)),
+        body.into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (_, list_b) = send(Some(&svc), Method::GET, &uri, Some(token(TENANT_B)), vec![]).await;
+    assert_eq!(list_b, "[]");
 }

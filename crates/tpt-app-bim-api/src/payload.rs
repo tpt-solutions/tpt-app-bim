@@ -389,6 +389,119 @@ fn take_optional(fields: &mut [Field], key: &str) -> Option<Option<String>> {
         .and_then(|(_, v)| v.take())
 }
 
+/// The model ids and tolerance read from a clash-check body.
+type ClashFields = (Option<String>, Option<String>, Option<f64>);
+
+/// Request body for starting a clash check (`POST /api/v1/projects/:pid/clash-checks`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClashCreate {
+    pub model_a: String,
+    pub model_b: String,
+    /// Metres. Absent or null means 0.
+    pub tolerance: Option<f64>,
+}
+
+impl ClashCreate {
+    pub fn from_json(src: &[u8]) -> Result<Self, PayloadError> {
+        let parsed: Result<ClashFields, nanojson::ParseError> = nanojson::parse_as(src, |p| {
+            let mut a = None;
+            let mut b = None;
+            let mut tol = None;
+            let mut seen = Vec::new();
+            p.object_begin()?;
+            while let Some(key) = p.member_decoded()?.map(str::to_owned) {
+                if seen.contains(&key) {
+                    return Err(p.unknown_field());
+                }
+                if p.is_null_ahead() {
+                    p.null()?;
+                } else {
+                    match key.as_str() {
+                        "model_a" => a = Some(p.string()?.to_owned()),
+                        "model_b" => b = Some(p.string()?.to_owned()),
+                        "tolerance" => tol = Some(p.float::<f64>()?),
+                        _ => return Err(p.unknown_field()),
+                    }
+                }
+                seen.push(key);
+            }
+            p.object_end()?;
+            Ok((a, b, tol))
+        });
+        let (a, b, tolerance) = parsed.map_err(|e| PayloadError(e.to_string()))?;
+        Ok(Self {
+            model_a: a.ok_or_else(|| PayloadError("field `model_a` must be a string".into()))?,
+            model_b: b.ok_or_else(|| PayloadError("field `model_b` must be a string".into()))?,
+            tolerance,
+        })
+    }
+}
+
+/// A clash check as the API returns it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClashResponse {
+    pub id: String,
+    pub project_id: String,
+    pub status: String,
+    pub model_a: String,
+    pub model_b: String,
+    pub tolerance: f64,
+    pub error: Option<String>,
+    pub result_key: Option<String>,
+    pub created_at: String,
+    pub completed_at: Option<String>,
+}
+
+impl ClashResponse {
+    pub fn to_json(&self) -> String {
+        nanojson::stringify_as(|s| write_clash(s, self)).expect("flat object always encodes")
+    }
+}
+
+/// Encode a list of clash checks as a JSON array.
+pub fn clashes_to_json(items: &[ClashResponse]) -> String {
+    nanojson::stringify_as(|s| {
+        s.array_begin()?;
+        for item in items {
+            write_clash(s, item)?;
+        }
+        s.array_end()
+    })
+    .expect("clash list always encodes")
+}
+
+fn write_clash<W: nanojson::Write>(
+    s: &mut nanojson::Serializer<W>,
+    c: &ClashResponse,
+) -> Result<(), nanojson::SerializeError<W::Error>> {
+    s.object_begin()?;
+    for (key, value) in [
+        ("id", &c.id),
+        ("project_id", &c.project_id),
+        ("status", &c.status),
+        ("model_a", &c.model_a),
+        ("model_b", &c.model_b),
+        ("created_at", &c.created_at),
+    ] {
+        s.member(key)?;
+        s.string(value)?;
+    }
+    s.member("tolerance")?;
+    s.float(c.tolerance)?;
+    for (key, value) in [
+        ("error", &c.error),
+        ("result_key", &c.result_key),
+        ("completed_at", &c.completed_at),
+    ] {
+        s.member(key)?;
+        match value {
+            Some(v) => s.string(v)?,
+            None => s.null()?,
+        }
+    }
+    s.object_end()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

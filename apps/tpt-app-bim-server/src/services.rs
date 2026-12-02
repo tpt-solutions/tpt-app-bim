@@ -10,15 +10,15 @@ use std::{
 use bytes::Bytes;
 use tpt_app_bim_api::{
     store::{
-        BlobError, BlobStore, IssuePatch, IssueRecord, IssueRepo, ModelRecord, ModelRepo, NewIssue,
-        NewModel, ProjectRecord, ProjectRepo, RepoError,
+        BlobError, BlobStore, ClashRecord, ClashRepo, IssuePatch, IssueRecord, IssueRepo,
+        ModelRecord, ModelRepo, NewIssue, NewModel, ProjectRecord, ProjectRepo, RepoError,
     },
     Services,
 };
 use tpt_app_bim_auth::Validator;
 use tpt_app_bim_persist::{
     object_store::{ObjectStore, ObjectStoreConfig},
-    postgres::{pool, Db, DbError, IssueRow, ModelRow, NewIssueRow, ProjectRow},
+    postgres::{pool, ClashRow, Db, DbError, IssueRow, ModelRow, NewIssueRow, ProjectRow},
     sigv4::Credentials,
 };
 
@@ -248,6 +248,11 @@ impl Services for AppServices {
     type Models = PgAdapter;
     type Projects = PgAdapter;
     type Issues = PgAdapter;
+    type Clashes = PgAdapter;
+
+    fn clashes(&self) -> &PgAdapter {
+        &self.pg
+    }
 
     fn issues(&self) -> &PgAdapter {
         &self.pg
@@ -314,5 +319,73 @@ fn to_repo_error(e: DbError) -> RepoError {
         DbError::Forbidden => RepoError::NotVisible,
         DbError::Conflict => RepoError::Conflict,
         other => RepoError::Backend(other.to_string()),
+    }
+}
+
+impl ClashRepo for PgAdapter {
+    async fn create(
+        &self,
+        tenant: &str,
+        id: &str,
+        project_id: &str,
+        model_a: &str,
+        model_b: &str,
+        tolerance: f64,
+    ) -> Result<ClashRecord, RepoError> {
+        self.db
+            .create_clash(tenant, id, project_id, model_a, model_b, tolerance)
+            .await
+            .map(clash_record)
+            .map_err(to_repo_error)
+    }
+
+    async fn set_status(
+        &self,
+        tenant: &str,
+        id: &str,
+        status: &str,
+        result_key: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<ClashRecord, RepoError> {
+        match self
+            .db
+            .set_clash_status(tenant, id, status, result_key, error)
+            .await
+        {
+            Ok(Some(row)) => Ok(clash_record(row)),
+            Ok(None) => Err(RepoError::NotVisible),
+            Err(e) => Err(to_repo_error(e)),
+        }
+    }
+
+    async fn get(&self, tenant: &str, id: &str) -> Result<Option<ClashRecord>, RepoError> {
+        self.db
+            .get_clash(tenant, id)
+            .await
+            .map(|row| row.map(clash_record))
+            .map_err(to_repo_error)
+    }
+
+    async fn list(&self, tenant: &str, project_id: &str) -> Result<Vec<ClashRecord>, RepoError> {
+        self.db
+            .list_clashes(tenant, project_id)
+            .await
+            .map(|rows| rows.into_iter().map(clash_record).collect())
+            .map_err(to_repo_error)
+    }
+}
+
+fn clash_record(r: ClashRow) -> ClashRecord {
+    ClashRecord {
+        id: r.id,
+        project_id: r.project_id,
+        status: r.status,
+        result_key: r.result_key,
+        model_a: r.model_a,
+        model_b: r.model_b,
+        tolerance: r.tolerance,
+        error: r.error,
+        created_at: r.created_at,
+        completed_at: r.completed_at,
     }
 }

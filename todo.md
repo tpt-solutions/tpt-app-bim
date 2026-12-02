@@ -191,11 +191,13 @@ Deliverable: TypeScript shell, WASM bindings, WebGL viewer, element selection.
 Deliverable: clash job queue, BCF issue UI, WebSocket sync, e2e clash→issue→resolve test.
 
 ### 3.1 Clash detection
-- [ ] Clash job API: `POST`, `GET` list, `GET` status/results under `/clash-checks`
-- [ ] Job lifecycle: pending → running → completed | failed (spec §8)
-- [ ] Worker design: separate workers via `tpt-swarm`. Confirm the crate exists first
-- [ ] Result storage in object store (`result_key`)
-- [ ] Clash visualization in viewer
+- [x] `POST /clash-checks`: compares two models of a project. Stores the check (migration 0008: model pair, tolerance, error) and its result document in object storage
+- [x] `GET /clash-checks` (list), `GET /clash-checks/{cid}` (status), `GET /clash-checks/{cid}/results` (the pairs). Tenant-scoped, RLS over clash_checks
+- [x] Geometry from tpt-c-ifc `element_meshes`, triangle tests from tpt-c-geometry `detect_mesh_clashes`, on a blocking thread. Only cross-model pairs are reported. Tested with unit tests, handler tests, a database test, and a live run against the real object store
+- [x] Job lifecycle: pending while it runs, then completed or failed (spec §8). The status is written at each step
+- [ ] Job queue and separate workers. Checks run inside the request now. Spec §14 recommends separate workers via `tpt-swarm`. That crate does not exist at the pin, so use an in-process queue or a worker binary instead
+- [ ] Clash visualization in the viewer (highlight the pairs in the 3D panel)
+- [ ] Clash tolerance and result detail (overlap volume) from `tpt-c-geometry::detect_clashes`, which the mesh check does not return
 
 ### 3.2 BCF issues
 - [x] `POST`, `GET` list and `PATCH` for issues under `/projects/{pid}/issues`. Tenant-scoped, with RLS over the issues table

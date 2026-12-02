@@ -441,6 +441,99 @@ impl Db {
         Ok(row.as_ref().map(issue_from_row))
     }
 
+    /// Start a clash check. It is stored `pending` until [`Db::set_clash_status`] finishes it.
+    pub async fn create_clash(
+        &self,
+        tenant: &str,
+        id: &str,
+        project_id: &str,
+        model_a: &str,
+        model_b: &str,
+        tolerance: f64,
+    ) -> Result<ClashRow, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let row = tx
+            .query_one(
+                &format!(
+                    "INSERT INTO clash_checks (id, project_id, status, model_a, model_b, tolerance) \
+                     VALUES ($1::text::uuid, $2::text::uuid, 'pending', $3::text::uuid, $4::text::uuid, $5) \
+                     RETURNING {CLASH_COLUMNS}"
+                ),
+                &[&id, &project_id, &model_a, &model_b, &tolerance],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(clash_from_row(&row))
+    }
+
+    /// Record the outcome of a check. `status` is `running`, `completed` or `failed`.
+    /// `Ok(None)` if the check does not exist or is not visible to `tenant`.
+    pub async fn set_clash_status(
+        &self,
+        tenant: &str,
+        id: &str,
+        status: &str,
+        result_key: Option<&str>,
+        error: Option<&str>,
+    ) -> Result<Option<ClashRow>, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let row = tx
+            .query_opt(
+                &format!(
+                    "UPDATE clash_checks SET \
+                         status = $2, \
+                         result_key = COALESCE($3, result_key), \
+                         error = $4, \
+                         completed_at = CASE WHEN $2 IN ('completed', 'failed') THEN NOW() ELSE completed_at END \
+                     WHERE id = $1::text::uuid \
+                     RETURNING {CLASH_COLUMNS}"
+                ),
+                &[&id, &status, &result_key, &error],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(row.as_ref().map(clash_from_row))
+    }
+
+    pub async fn get_clash(&self, tenant: &str, id: &str) -> Result<Option<ClashRow>, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let row = tx
+            .query_opt(
+                &format!("SELECT {CLASH_COLUMNS} FROM clash_checks WHERE id = $1::text::uuid"),
+                &[&id],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(row.as_ref().map(clash_from_row))
+    }
+
+    pub async fn list_clashes(
+        &self,
+        tenant: &str,
+        project_id: &str,
+    ) -> Result<Vec<ClashRow>, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT {CLASH_COLUMNS} FROM clash_checks WHERE project_id = $1::text::uuid \
+                     ORDER BY created_at, id"
+                ),
+                &[&project_id],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(rows.iter().map(clash_from_row).collect())
+    }
+
     async fn checkout(&self) -> Result<deadpool_postgres::Object, DbError> {
         self.pool
             .get()
@@ -490,6 +583,39 @@ async fn set_tenant(tx: &tokio_postgres::Transaction<'_>, tenant: &str) -> Resul
     tx.execute("SELECT set_config('app.tenant_id', $1, true)", &[&tenant])
         .await?;
     Ok(())
+}
+
+/// A clash check as stored.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ClashRow {
+    pub id: String,
+    pub project_id: String,
+    pub status: String,
+    pub result_key: Option<String>,
+    pub model_a: String,
+    pub model_b: String,
+    pub tolerance: f64,
+    pub error: Option<String>,
+    pub created_at: String,
+    pub completed_at: Option<String>,
+}
+
+const CLASH_COLUMNS: &str = "id::text, project_id::text, status, result_key, model_a::text, \
+    model_b::text, tolerance, error, created_at::text, completed_at::text";
+
+fn clash_from_row(r: &tokio_postgres::Row) -> ClashRow {
+    ClashRow {
+        id: r.get(0),
+        project_id: r.get(1),
+        status: r.get(2),
+        result_key: r.get(3),
+        model_a: r.get(4),
+        model_b: r.get(5),
+        tolerance: r.get(6),
+        error: r.get(7),
+        created_at: r.get(8),
+        completed_at: r.get(9),
+    }
 }
 
 /// Input for [`Db::create_issue`].
