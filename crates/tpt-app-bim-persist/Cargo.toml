@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 [package]
 name = "tpt-app-bim-persist"
-description = "Persistence adapters for tpt-app-bim (object storage signing, Postgres, SQLite)"
+description = "Persistence adapters for tpt-app-bim (S3-compatible object storage and Postgres)"
+readme = "README.md"
+keywords = ["bim", "postgres", "s3", "sigv4", "migrations"]
+categories = ["database", "web-programming::http-client"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

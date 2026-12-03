@@ -2,6 +2,9 @@
 [package]
 name = "tpt-app-bim-sync"
 description = "tpt-app-bim sync crate (scaffold; implemented in a later phase)"
+readme = "README.md"
+keywords = ["bim", "websocket", "live-updates", "sync", "scaffold"]
+categories = ["web-programming::websocket"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

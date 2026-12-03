@@ -2,6 +2,9 @@
 [package]
 name = "tpt-app-bim-auth"
 description = "JWT (HS256) validation for tpt-app-bim"
+readme = "README.md"
+keywords = ["bim", "jwt", "hs256", "authentication", "token"]
+categories = ["cryptography", "web-programming"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

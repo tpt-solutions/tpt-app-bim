@@ -2,6 +2,9 @@
 [package]
 name = "tpt-app-bim-server"
 description = "Unified tpt-app-bim backend binary"
+readme = "README.md"
+keywords = ["bim", "ifc", "server", "hyper", "postgres"]
+categories = ["web-programming::http-server", "command-line-utilities"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

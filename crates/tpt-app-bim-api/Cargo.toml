@@ -2,6 +2,9 @@
 [package]
 name = "tpt-app-bim-api"
 description = "HTTP gateway (hyper) for tpt-app-bim"
+readme = "README.md"
+keywords = ["bim", "ifc", "bcf", "clash-detection", "hyper"]
+categories = ["web-programming::http-server", "web-programming::websocket"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

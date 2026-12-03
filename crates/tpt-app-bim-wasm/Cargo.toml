@@ -2,6 +2,9 @@
 [package]
 name = "tpt-app-bim-wasm"
 description = "WASM bindings for tpt-app-bim: client-side IFC summary"
+readme = "README.md"
+keywords = ["bim", "ifc", "wasm", "webassembly", "wasm-bindgen"]
+categories = ["wasm", "api-bindings"]
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
