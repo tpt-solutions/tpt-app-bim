@@ -14,6 +14,10 @@ use std::path::PathBuf;
 /// Minimum JWT secret length in bytes. HS256 needs a key at least as long as the hash output.
 pub const MIN_JWT_SECRET_LEN: usize = 32;
 
+/// The upload cap when `TPT_MAX_UPLOAD_MB` is not set, and the largest the variable accepts.
+pub const DEFAULT_MAX_UPLOAD_MB: usize = 64;
+pub const MAX_UPLOAD_MB: usize = 256;
+
 /// Variables every service configuration needs, whatever the blob storage.
 const CORE_VARS: &[&str] = &["TPT_DATABASE_URL", "TPT_JWT_SECRET", "TPT_JWT_ISSUER"];
 
@@ -74,6 +78,8 @@ pub struct ServiceConfig {
     /// Postgres connection string. Must name a non-superuser role (RLS applies only to it).
     pub database_url: String,
     pub pool_size: usize,
+    /// Largest upload accepted, in bytes (`TPT_MAX_UPLOAD_MB`, default 64).
+    pub max_upload_bytes: usize,
     pub blobs: BlobSettings,
     pub jwt_secret: Vec<u8>,
     /// Required `iss` claim. See ADR-0009.
@@ -224,6 +230,19 @@ pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, Confi
         },
     };
 
+    let max_upload_bytes = match get("TPT_MAX_UPLOAD_MB") {
+        None => DEFAULT_MAX_UPLOAD_MB * 1024 * 1024,
+        Some(raw) => match raw.parse::<usize>() {
+            Ok(mb) if (1..=MAX_UPLOAD_MB).contains(&mb) => mb * 1024 * 1024,
+            _ => {
+                return Err(ConfigError::Invalid(
+                    "TPT_MAX_UPLOAD_MB",
+                    format!("must be an integer from 1 to {MAX_UPLOAD_MB}"),
+                ))
+            }
+        },
+    };
+
     let blobs = blobs_from_lookup(&get)?;
 
     Ok(Config {
@@ -231,6 +250,7 @@ pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Config, Confi
         services: Some(ServiceConfig {
             database_url: present(&get, "TPT_DATABASE_URL").expect("checked above"),
             pool_size,
+            max_upload_bytes,
             blobs,
             jwt_secret,
             jwt_issuer: issuer,
@@ -442,5 +462,48 @@ mod tests {
         assert!(!shown.contains(SECRET));
         assert!(!shown.contains("sk\""));
         assert!(!shown.contains("postgres://"));
+    }
+}
+
+#[cfg(test)]
+mod upload_cap_tests {
+    use super::*;
+
+    const SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    fn services_with(extra: &[(&str, &str)]) -> Result<Config, ConfigError> {
+        let mut vars = vec![
+            ("TPT_DATABASE_URL", "postgres://app@db:5432/tpt"),
+            ("TPT_JWT_SECRET", SECRET),
+            ("TPT_JWT_ISSUER", "https://issuer.example/auth/v1"),
+            ("TPT_BLOB_DIR", "C:/data/blobs"),
+        ];
+        vars.extend_from_slice(extra);
+        from_lookup(|k| {
+            vars.iter()
+                .find(|(n, _)| *n == k)
+                .map(|(_, v)| v.to_string())
+        })
+    }
+
+    #[test]
+    fn the_upload_cap_defaults_to_64_mebibytes() {
+        let cfg = services_with(&[]).unwrap();
+        assert_eq!(cfg.services.unwrap().max_upload_bytes, 64 * 1024 * 1024);
+    }
+
+    #[test]
+    fn the_upload_cap_is_set_in_mebibytes_within_bounds() {
+        let cfg = services_with(&[("TPT_MAX_UPLOAD_MB", "16")]).unwrap();
+        assert_eq!(cfg.services.unwrap().max_upload_bytes, 16 * 1024 * 1024);
+        for bad in ["0", "257", "lots"] {
+            assert!(
+                matches!(
+                    services_with(&[("TPT_MAX_UPLOAD_MB", bad)]),
+                    Err(ConfigError::Invalid("TPT_MAX_UPLOAD_MB", _))
+                ),
+                "{bad} should be refused"
+            );
+        }
     }
 }

@@ -40,6 +40,7 @@ pub struct AppServices {
     pg: PgAdapter,
     clash_queue: ClashQueue,
     gltf_cache: tpt_app_bim_api::gltf::GltfCache,
+    max_upload_bytes: usize,
 }
 
 /// The blob store the configuration chose.
@@ -95,6 +96,7 @@ pub fn build(
         pg: PgAdapter { db: Db::new(pool) },
         clash_queue,
         gltf_cache: Default::default(),
+        max_upload_bytes: cfg.max_upload_bytes,
     };
     Ok((services, jobs))
 }
@@ -324,6 +326,10 @@ impl Services for AppServices {
 
     fn gltf_cache(&self) -> &tpt_app_bim_api::gltf::GltfCache {
         &self.gltf_cache
+    }
+
+    fn max_upload_bytes(&self) -> usize {
+        self.max_upload_bytes
     }
 
     type Blobs = AnyBlobs;

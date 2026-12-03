@@ -176,6 +176,7 @@ async fn upload_list_get_with_tenant_isolation() {
     let (svc, _jobs) = build(&ServiceConfig {
         database_url: app_url,
         pool_size: 4,
+        max_upload_bytes: 64 * 1024 * 1024,
         blobs: BlobSettings::S3 {
             endpoint: format!("http://{s3_addr}"),
             region: "us-east-1".into(),
@@ -340,6 +341,7 @@ async fn issues_over_http_on_the_real_database() {
     let (svc, _jobs) = build(&ServiceConfig {
         database_url: app_url,
         pool_size: 4,
+        max_upload_bytes: 64 * 1024 * 1024,
         blobs: BlobSettings::S3 {
             endpoint: "http://127.0.0.1:9".into(),
             region: "us-east-1".into(),
@@ -434,6 +436,7 @@ async fn unfinished_clash_check_is_requeued_on_the_real_database() {
     let (svc, mut jobs) = build(&ServiceConfig {
         database_url: app_url,
         pool_size: 4,
+        max_upload_bytes: 64 * 1024 * 1024,
         blobs: BlobSettings::S3 {
             endpoint: format!("http://{s3_addr}"),
             region: "us-east-1".into(),

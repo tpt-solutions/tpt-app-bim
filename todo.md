@@ -78,8 +78,8 @@ Still open:
 - [x] `scripts/check-migrations.sh` (applies `migrations/` and `tests/sql/` to a disposable DB; Phase 1)
 - [x] `.github/workflows/ci.yml` per spec §11, with the cargo-deny action
 - [x] All CI gates pass locally: fmt, clippy `-D warnings`, test, doc, deny, scripts
-- [ ] CI green on GitHub (not yet pushed)
-- [x] CI `database` job: Postgres 16 service container, runs `check-migrations.sh`, then the database-backed tests. Written, **not yet run on GitHub**
+- [x] CI green on GitHub: run 47003766801 on master (`fe36a49`) passed `check`, `database` and `web`. The `database` job connects as the superuser, so the non-superuser RLS run is still local-only
+- [x] CI `database` job: Postgres 16 service container, runs `check-migrations.sh`, then the database-backed tests. Green on GitHub (run 47003766801)
 
 ### 0.5 Skeleton crates
 - [x] `tpt-app-bim-api` with `GET /health` on hyper (tokio rt/net/sync/macros only), 404 for unknown paths
@@ -147,7 +147,7 @@ Deliverable: workspace scaffolded, `tpt-app-bim-api` serves IFC upload + list, P
 - [x] Migration runner: `tpt-app-bim-server migrate`. Compiled-in SQL, `schema_migrations` with SHA-256 checksums, one transaction per migration, advisory lock for concurrent runs. A changed applied file is an error. Tested on a real database (apply, idempotent re-run, checksum mismatch, rollback)
 - [x] Migration Job in the Kubernetes manifest, with the owner URL in its own Secret that the app Deployment never mounts
 - [x] Network policy `deploy/k8s/network-policy.yaml`: Postgres accepts only pods labelled `tpt-app-bim/db-client=true` from namespace `tpt-app`. Assumes the namespaces `tpt-app` and `data`. **Not applied or validated**
-- [ ] `check-migrations.sh` and the CI `database` job now use the runner, then the SQL RLS checks. Not yet run on GitHub
+- [x] `check-migrations.sh` and the CI `database` job use the runner, then the SQL RLS checks. Green on GitHub (run 47003766801)
 
 ---
 
@@ -243,9 +243,9 @@ Deliverable: perf for large models, security audit, docs, beta release.
   - [x] The sweep CronJob mounted the app secret, including the JWT secret. It now reads only object store settings, and its secret holds only those keys
   - [x] Parsing ran inline on the single runtime thread, so a large upload could stall `/health`. Upload summary and clash load now run on blocking threads
   - [x] A misconfigured database role could silently disable RLS. The server now refuses to start as a superuser or BYPASSRLS role. It needs the database reachable at startup
-  - [ ] No connection cap, no header-read timeout, and uploads buffered in full (up to 256 MiB per request). Needs a concurrency limit and a lower or streamed upload cap
+  - [x] Connection cap (256), header-read timeout (10 s) and body-read timeout (60 s). Uploads are still buffered whole, which validation needs; memory is bounded by 4 concurrent uploads and the cap (`TPT_MAX_UPLOAD_MB`, default 64). ADR-0022
   - [ ] `assigned_to` accepts any UUID, with no membership check. Needs the user directory
-  - [ ] Child routes ignore the project id in the path. No cross-tenant impact today
+  - [x] Child routes check the project in the path: a model, issue or clash check of another project is `404`. ADR-0022
   - [x] `result_key` is no longer returned in clash responses. Decided: hide it. The stored record keeps it for the results endpoint. The web app does not use it. Noted in docs/api/README.md
   - [x] Pods set `automountServiceAccountToken: false`. A default-deny ingress policy for `tpt-app` admits only the ingress controller on 8080 (assumes namespace `ingress-nginx`). Not applied to a cluster
 - [ ] Network policy: MinIO is not covered yet, and egress is unrestricted

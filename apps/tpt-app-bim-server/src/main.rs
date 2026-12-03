@@ -26,7 +26,12 @@ use std::{
 use bytes::Bytes;
 use http_body_util::Full;
 use hyper::{body::Incoming, server::conn::http1, service::service_fn, Request, Response};
-use hyper_util::rt::TokioIo;
+use hyper_util::rt::{TokioIo, TokioTimer};
+
+/// Most connections served at once (see the accept loop).
+const MAX_CONNECTIONS: usize = 256;
+/// Longest a client may take to send a request's headers. A slower client is disconnected.
+const HEADER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 use tokio::net::TcpListener;
 use tpt_app_bim_api::handle;
 
@@ -237,15 +242,27 @@ async fn main() -> io::Result<()> {
         }
     );
 
+    // A slot is taken before each accept, so at most MAX_CONNECTIONS are served at once. A socket
+    // that has upgraded to live updates keeps its slot until it closes. Connections beyond the
+    // limit wait in the accept queue.
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
+        let slot = slots
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the connection semaphore is never closed");
         let (stream, _peer) = listener.accept().await?;
         let services = services.clone();
         tokio::spawn(async move {
+            let _slot = slot;
             let service = service_fn(move |req: Request<Incoming>| {
                 let services = services.clone();
                 async move { Ok::<_, Infallible>(serve(services.as_deref(), req).await) }
             });
             if let Err(err) = http1::Builder::new()
+                .timer(TokioTimer::new())
+                .header_read_timeout(HEADER_READ_TIMEOUT)
                 .serve_connection(TokioIo::new(stream), service)
                 .with_upgrades()
                 .await

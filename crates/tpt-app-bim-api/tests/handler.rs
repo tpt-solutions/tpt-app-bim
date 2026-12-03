@@ -2750,3 +2750,100 @@ async fn issue_changes_are_published_to_the_project_channel() {
         "the issue.created change was not published"
     );
 }
+
+// ---- Hardening: children are reached only through their own project (todo.md 4.2) ----
+
+/// A model, issue or clash check is found only under the project it belongs to. The same tenant
+/// asking through another project gets the same `404` as for a missing id.
+#[tokio::test]
+async fn children_are_found_only_under_their_own_project() {
+    let svc = Fake::new();
+    let (_, up) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let model = first_id(&up);
+    let (_, issue) = send(
+        Some(&svc),
+        Method::POST,
+        &issues_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        json_body(r#"{"title":"Scoped"}"#),
+    )
+    .await;
+    let issue_id = first_id(&issue);
+
+    let other = UNKNOWN_PROJECT;
+    let get = |uri: String| {
+        let svc = &svc;
+        async move {
+            send(
+                Some(svc),
+                Method::GET,
+                &uri,
+                Some(token(TENANT_A)),
+                Vec::new(),
+            )
+            .await
+            .0
+        }
+    };
+    assert_eq!(
+        get(format!("/api/v1/projects/{other}/models/{model}")).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(format!("/api/v1/projects/{other}/models/{model}/gltf")).await,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        get(format!("/api/v1/projects/{other}/issues/{issue_id}/bcf")).await,
+        StatusCode::NOT_FOUND
+    );
+
+    let (status, _) = send(
+        Some(&svc),
+        Method::PATCH,
+        &format!("/api/v1/projects/{other}/issues/{issue_id}"),
+        Some(token(TENANT_A)),
+        json_body(r#"{"status":"closed"}"#),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "a PATCH through another project changes nothing"
+    );
+
+    // The same request through the right project still works.
+    assert_eq!(
+        get(format!("/api/v1/projects/{PROJECT_A}/models/{model}")).await,
+        StatusCode::OK
+    );
+    assert_eq!(
+        get(format!(
+            "/api/v1/projects/{PROJECT_A}/issues/{issue_id}/bcf"
+        ))
+        .await,
+        StatusCode::OK
+    );
+}
+
+/// An upload that declares more than the cap is refused before its body is read.
+#[tokio::test]
+async fn an_upload_declaring_more_than_the_cap_is_refused_at_once() {
+    let svc = Fake::new();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(upload_uri(PROJECT_A))
+        .header(header::AUTHORIZATION, token(TENANT_A))
+        .header(header::CONTENT_LENGTH, "1073741824")
+        .body(Full::new(Bytes::from_static(b"small")))
+        .unwrap();
+    let res = handle(Some(&svc), req).await;
+    assert_eq!(res.status(), StatusCode::PAYLOAD_TOO_LARGE);
+}

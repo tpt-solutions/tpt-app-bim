@@ -49,8 +49,29 @@ use crate::store::{
 /// Largest clash tolerance accepted, in metres.
 pub const MAX_CLASH_TOLERANCE_M: f64 = 1.0;
 
-/// Default upload cap. Override with [`Services::max_upload_bytes`].
-pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 256 * 1024 * 1024;
+/// Default upload cap. Override with [`Services::max_upload_bytes`]. An upload is held in memory
+/// while it is validated, so the cap is also the memory bound for one upload.
+pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// Uploads that may be read and validated at once. Each holds up to the cap in memory, and parsing
+/// copies it once more, so the peak is about twice this times the cap. Further uploads wait.
+pub const MAX_CONCURRENT_UPLOADS: usize = 4;
+
+/// The slots that bound concurrent uploads. One set per process.
+fn upload_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(MAX_CONCURRENT_UPLOADS))
+}
+
+/// The Content-Length a request declares, if it declares one.
+fn declared_length(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(header::CONTENT_LENGTH)?
+        .to_str()
+        .ok()?
+        .parse()
+        .ok()
+}
 
 /// Cap for JSON request bodies. Project creation needs far less than this.
 pub const MAX_JSON_BODY_BYTES: usize = 64 * 1024;
@@ -338,7 +359,8 @@ where
             let Some(tenant) = authenticate(svc, req.headers()) else {
                 return unauthorized();
             };
-            upload(svc, &tenant, pid, req.into_body()).await
+            let declared = declared_length(req.headers());
+            upload(svc, &tenant, pid, declared, req.into_body()).await
         }
         (&Method::GET, ["api", "v1", "projects", pid, "models"]) => {
             if !is_uuid(pid) {
@@ -356,7 +378,7 @@ where
             let Some(tenant) = authenticate(svc, req.headers()) else {
                 return unauthorized();
             };
-            get_one(svc, &tenant, mid).await
+            get_one(svc, &tenant, pid, mid).await
         }
         (&Method::POST, ["api", "v1", "projects", pid, "issues"]) => {
             if !is_uuid(pid) {
@@ -383,7 +405,7 @@ where
             let Some(caller) = authenticate_caller(svc, req.headers()) else {
                 return unauthorized();
             };
-            update_issue(svc, &caller.tenant, iid, req.into_body()).await
+            update_issue(svc, &caller.tenant, pid, iid, req.into_body()).await
         }
         (&Method::POST, ["api", "v1", "projects", pid, "issues", "import"]) => {
             if !is_uuid(pid) {
@@ -402,7 +424,7 @@ where
             let Some(caller) = authenticate_caller(svc, req.headers()) else {
                 return unauthorized();
             };
-            export_issue(svc, &caller.tenant, iid).await
+            export_issue(svc, &caller.tenant, pid, iid).await
         }
         (&Method::GET, ["api", "v1", "projects", pid, "issues", "export"]) => {
             if !is_uuid(pid) {
@@ -429,7 +451,7 @@ where
             let Some(tenant) = authenticate(svc, req.headers()) else {
                 return unauthorized();
             };
-            model_gltf(svc, &tenant, mid).await
+            model_gltf(svc, &tenant, pid, mid).await
         }
         (&Method::POST, ["api", "v1", "projects", pid, "rule-sets"]) => {
             if !is_uuid(pid) {
@@ -536,8 +558,10 @@ where
                 return unauthorized();
             };
             match svc.clashes().get(&tenant, cid).await {
-                Ok(Some(record)) => json(StatusCode::OK, clash_response(record).to_json()),
-                Ok(None) => error(StatusCode::NOT_FOUND, "not_found"),
+                Ok(Some(record)) if record.project_id == *pid => {
+                    json(StatusCode::OK, clash_response(record).to_json())
+                }
+                Ok(_) => error(StatusCode::NOT_FOUND, "not_found"),
                 Err(e) => repo_error(e),
             }
         }
@@ -548,7 +572,7 @@ where
             let Some(tenant) = authenticate(svc, req.headers()) else {
                 return unauthorized();
             };
-            clash_results(svc, &tenant, cid).await
+            clash_results(svc, &tenant, pid, cid).await
         }
         _ => error(StatusCode::NOT_FOUND, "not_found"),
     }
@@ -674,14 +698,19 @@ where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    match Limited::new(body, limit).collect().await {
-        Ok(collected) => Ok(collected.to_bytes()),
-        Err(e) if e.is::<LengthLimitError>() => {
+    // A body that arrives too slowly is cut off, so a client cannot hold a request open by trickling.
+    match tokio::time::timeout(BODY_READ_TIMEOUT, Limited::new(body, limit).collect()).await {
+        Err(_) => Err(Box::new(error(StatusCode::REQUEST_TIMEOUT, "timeout"))),
+        Ok(Ok(collected)) => Ok(collected.to_bytes()),
+        Ok(Err(e)) if e.is::<LengthLimitError>() => {
             Err(Box::new(error(StatusCode::PAYLOAD_TOO_LARGE, "too_large")))
         }
-        Err(_) => Err(Box::new(error(StatusCode::BAD_REQUEST, "bad_body"))),
+        Ok(Err(_)) => Err(Box::new(error(StatusCode::BAD_REQUEST, "bad_body"))),
     }
 }
+
+/// Longest a request body may take to arrive, in total.
+pub const BODY_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
 
 async fn create_project<S, B>(svc: &S, tenant: &str, body: B) -> Response<Full<Bytes>>
 where
@@ -738,12 +767,28 @@ async fn get_project<S: Services>(
     }
 }
 
-async fn upload<S, B>(svc: &S, tenant: &str, project_id: &str, body: B) -> Response<Full<Bytes>>
+async fn upload<S, B>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    declared: Option<u64>,
+    body: B,
+) -> Response<Full<Bytes>>
 where
     S: Services,
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
+    // Refuse a declared size over the cap before reading anything. The read below stops at the
+    // cap too, for requests that declare no size or declare a false one.
+    if declared.is_some_and(|n| n > svc.max_upload_bytes() as u64) {
+        return error(StatusCode::PAYLOAD_TOO_LARGE, "too_large");
+    }
+    // Wait for a slot, so only a bounded number of files are in memory at once.
+    let _slot = match upload_slots().acquire().await {
+        Ok(permit) => permit,
+        Err(_) => return error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    };
     let bytes = match read_body(body, svc.max_upload_bytes()).await {
         Ok(b) => b,
         Err(resp) => return *resp,
@@ -825,10 +870,18 @@ async fn list<S: Services>(svc: &S, tenant: &str, project_id: &str) -> Response<
     }
 }
 
-async fn get_one<S: Services>(svc: &S, tenant: &str, model_id: &str) -> Response<Full<Bytes>> {
+async fn get_one<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    model_id: &str,
+) -> Response<Full<Bytes>> {
     match svc.models().get(tenant, model_id).await {
-        Ok(Some(record)) => json(StatusCode::OK, model_response(record).to_json()),
-        Ok(None) => error(StatusCode::NOT_FOUND, "not_found"),
+        // A model of another project is not found here, even if it is the tenant's.
+        Ok(Some(record)) if record.project_id == project_id => {
+            json(StatusCode::OK, model_response(record).to_json())
+        }
+        Ok(_) => error(StatusCode::NOT_FOUND, "not_found"),
         Err(e) => repo_error(e),
     }
 }
@@ -968,12 +1021,23 @@ async fn list_issues<S: Services>(
     }
 }
 
-async fn update_issue<S, B>(svc: &S, tenant: &str, issue_id: &str, body: B) -> Response<Full<Bytes>>
+async fn update_issue<S, B>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    issue_id: &str,
+    body: B,
+) -> Response<Full<Bytes>>
 where
     S: Services,
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
+    match svc.issues().get(tenant, issue_id).await {
+        Ok(Some(record)) if record.project_id == project_id => {}
+        Ok(_) => return error(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => return repo_error(e),
+    }
     let bytes = match read_body(body, MAX_JSON_BODY_BYTES).await {
         Ok(b) => b,
         Err(resp) => return *resp,
@@ -1226,10 +1290,15 @@ where
 /// glTF for one model. The tenant check runs on every request. The export is cached by
 /// object key, so the IFC is parsed once per model until it is evicted. A cache miss parses
 /// on a blocking thread, so a large model does not hold up the runtime.
-async fn model_gltf<S: Services>(svc: &S, tenant: &str, model_id: &str) -> Response<Full<Bytes>> {
+async fn model_gltf<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    model_id: &str,
+) -> Response<Full<Bytes>> {
     let record = match svc.models().get(tenant, model_id).await {
-        Ok(Some(record)) => record,
-        Ok(None) => return error(StatusCode::NOT_FOUND, "not_found"),
+        Ok(Some(record)) if record.project_id == project_id => record,
+        Ok(_) => return error(StatusCode::NOT_FOUND, "not_found"),
         Err(e) => return repo_error(e),
     };
     let cache = svc.gltf_cache();
@@ -1475,11 +1544,12 @@ async fn run_clash<S: Services>(
 async fn clash_results<S: Services>(
     svc: &S,
     tenant: &str,
+    project_id: &str,
     clash_id: &str,
 ) -> Response<Full<Bytes>> {
     let record = match svc.clashes().get(tenant, clash_id).await {
-        Ok(Some(r)) => r,
-        Ok(None) => return error(StatusCode::NOT_FOUND, "not_found"),
+        Ok(Some(r)) if r.project_id == project_id => r,
+        Ok(_) => return error(StatusCode::NOT_FOUND, "not_found"),
         Err(e) => return repo_error(e),
     };
     if record.status != "completed" {
@@ -1964,14 +2034,19 @@ async fn export_container<S: Services>(
     }
 }
 
-async fn export_issue<S: Services>(svc: &S, tenant: &str, issue_id: &str) -> Response<Full<Bytes>> {
+async fn export_issue<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    issue_id: &str,
+) -> Response<Full<Bytes>> {
     match svc.issues().get(tenant, issue_id).await {
-        Ok(Some(record)) => Response::builder()
+        Ok(Some(record)) if record.project_id == project_id => Response::builder()
             .status(StatusCode::OK)
             .header(header::CONTENT_TYPE, "application/xml")
             .body(Full::new(Bytes::from(bcf::export(&record))))
             .expect("static response parts are valid"),
-        Ok(None) => error(StatusCode::NOT_FOUND, "not_found"),
+        Ok(_) => error(StatusCode::NOT_FOUND, "not_found"),
         Err(e) => repo_error(e),
     }
 }

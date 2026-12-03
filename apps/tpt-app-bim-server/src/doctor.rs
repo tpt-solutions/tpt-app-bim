@@ -301,6 +301,7 @@ mod tests {
         let db = check_database(&ServiceConfig {
             database_url: vars[0].1.to_string(),
             pool_size: 1,
+            max_upload_bytes: 64 * 1024 * 1024,
             blobs: config::BlobSettings::Dir("C:/tmp/tpt-doctor-test".into()),
             jwt_secret: vars[1].1.as_bytes().to_vec(),
             jwt_issuer: vars[2].1.to_string(),
