@@ -112,7 +112,13 @@ pub async fn detect(
         // Keep only pairs with one element from each model, and put the model-A element first.
         .filter_map(|c| {
             let (lo, hi) = if c.a < c.b { (c.a, c.b) } else { (c.b, c.a) };
-            (lo < split && hi >= split).then_some((lo, hi, c.triangle_pairs))
+            // An element never clashes with itself. Two uploads of one design share element ids
+            // (they come from the IFC GlobalIds), so the same element can meet its own copy.
+            (lo < split && hi >= split && all[lo].id != all[hi].id).then_some((
+                lo,
+                hi,
+                c.triangle_pairs,
+            ))
         })
         .map(|(lo, hi, triangle_pairs)| Pair {
             a: element_ref(&all[lo]),
@@ -484,5 +490,66 @@ mod results_tests {
         assert_eq!(parse_results(r#"{"pairs":[]}"#).unwrap(), Vec::new());
         assert!(parse_results(r#"{"other":[]}"#).is_err());
         assert!(parse_results("not json").is_err());
+    }
+}
+
+#[cfg(test)]
+mod same_element_tests {
+    use super::*;
+    use tpt_c_geometry::Point3;
+
+    fn box_mesh() -> Mesh {
+        let v = |x: f64, y: f64, z: f64| Point3 { x, y, z };
+        Mesh::new(
+            vec![
+                v(0.0, 0.0, 0.0),
+                v(1.0, 0.0, 0.0),
+                v(1.0, 1.0, 0.0),
+                v(0.0, 1.0, 0.0),
+                v(0.0, 0.0, 1.0),
+                v(1.0, 0.0, 1.0),
+                v(1.0, 1.0, 1.0),
+                v(0.0, 1.0, 1.0),
+            ],
+            vec![
+                [0, 1, 2],
+                [0, 2, 3],
+                [4, 5, 6],
+                [4, 6, 7],
+                [0, 1, 5],
+                [0, 5, 4],
+                [2, 3, 7],
+                [2, 7, 6],
+                [1, 2, 6],
+                [1, 6, 5],
+                [0, 3, 7],
+                [0, 7, 4],
+            ],
+        )
+    }
+
+    fn element(id: &str) -> Element {
+        Element {
+            id: id.into(),
+            name: "wall".into(),
+            category: "Wall".into(),
+            mesh: box_mesh(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_same_element_in_two_models_is_not_a_clash() {
+        let pairs = detect(vec![element("same")], vec![element("same")], 0.0)
+            .await
+            .unwrap();
+        assert!(pairs.is_empty(), "{pairs:?}");
+    }
+
+    #[tokio::test]
+    async fn different_elements_that_overlap_still_clash() {
+        let pairs = detect(vec![element("a")], vec![element("b")], 0.0)
+            .await
+            .unwrap();
+        assert_eq!(pairs.len(), 1);
     }
 }

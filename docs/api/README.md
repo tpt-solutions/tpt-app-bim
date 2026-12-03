@@ -99,7 +99,7 @@ An optional `viewpoint` keeps the view the issue was raised from (ADR-0017):
                "selected": [{"name": "Door D1", "category": "Door"}]}}
 ```
 
-Every field of the viewpoint is optional. `camera.distance` must be above zero, and all camera numbers must be finite. `selected` holds at most 20 elements, named by name and category. Unknown fields are refused with `400`. The issue carries the viewpoint as an object in every response, or `null` when it has none. A viewpoint is set only at creation.
+Every field of the viewpoint is optional. `camera.distance` must be above zero, and all camera numbers must be finite. `selected` holds at most 20 elements, named by name and category, and optionally by `element` (the element id, from the element index below). Unknown fields are refused with `400`. The issue carries the viewpoint as an object in every response, or `null` when it has none. A viewpoint is set only at creation.
 
 ### `GET /api/v1/projects/{pid}/issues`
 Returns `200` with the project's issues, oldest first.
@@ -211,3 +211,41 @@ Withdraws an approval. `204`, or `404` if there was none.
 
 ### Approved pairs in results
 `GET .../clash-checks/{cid}/results` marks each pair with `approved` (bool) and `approval_reason` (string or null). The stored result document does not change. A client that wants to hide approved pairs filters on `approved`.
+
+## Model elements
+
+### `GET /api/v1/projects/{pid}/models/{mid}/elements`
+The model's elements in glTF node order (ADR-0018): `[{"index", "element", "name", "category"}, ...]`. Node `index` in the glTF from `.../gltf` is the element with that `index`. The 3D viewer uses this to highlight clash pairs and to record picked elements by id. Only elements with geometry are listed, as in the glTF.
+
+## Rule set library
+
+A project keeps the rule set versions it has stored (ADR-0019). A stored version is validated the same way a compliance run validates a rule set, and is never replaced.
+
+### `POST /api/v1/projects/{pid}/rule-sets`
+Body: a declarative rule set (the same JSON as the compliance endpoint, with `samples`). Returns `201` with the stored version: `{"id", "project_id", "rule_set_id", "version", "title", "source", "created_by", "created_at"}`. The `id` is generated, and is what the run endpoint takes.
+
+Errors: `422 invalid_rule_set` (malformed, no samples, a sample disagrees, or `meta.id`/`meta.version` out of range), `409 conflict` if the same `meta.id` and `meta.version` are already stored, `413` above 256 KiB, `404` for another tenant's project.
+
+### `GET /api/v1/projects/{pid}/rule-sets`
+The project's versions, newest first, without bodies.
+
+### `POST /api/v1/projects/{pid}/models/{mid}/compliance/{rid}`
+Runs a stored version over one model. The report is the same as the inline compliance endpoint's, and names the version it used. `404` if the version is not in this project.
+
+## Live updates
+
+### `GET /api/v1/projects/{pid}/sync` (WebSocket)
+Upgrades to a WebSocket that reports changes in one project (ADR-0020). The client offers two subprotocols: `tpt.sync` and `bearer.<token>`. The server checks the token and the project before it switches, and answers with `tpt.sync`. A request without the upgrade headers, or without a valid token, gets `400` or `401`. A project of another tenant gets `404`.
+
+Messages from the server are JSON text:
+- `{"type": "hello", "project_id"}` once, when the subscription starts.
+- `{"type", "project_id", "id"}` for each change. `type` is `issue.created`, `issue.updated`, `model.ready`, `clash.completed` or `clash.failed`. `id` is the issue, model or clash check.
+- `{"type": "resync", "project_id"}` when the client fell behind. Reload what is shown.
+
+The client may send ping (answered with pong) and close. Other frames are ignored. Changes are not stored: a client that reconnects reloads from the API.
+
+Browsers send the token in the subprotocol list, because they cannot set an `Authorization` header on a WebSocket.
+
+## BCF viewpoints
+
+The container export (`GET .../issues/export`) adds a `{topic}/{guid}.bcfv` for each issue raised with a camera. It is a BCF 2.1 `VisualizationInfo` with the camera position, direction and up vector, and the markup refers to it (ADR-0021). Selections are not written. The single-topic export has no viewpoint. The file layout has not been checked in a BCF viewer.

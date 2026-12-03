@@ -1,0 +1,28 @@
+{
+  "name": "tpt-app-bim",
+  "dockerComposeFile": "docker-compose.yml",
+  "service": "dev",
+  "workspaceFolder": "/workspaces/tpt-app-bim",
+  "features": {
+    "ghcr.io/devcontainers/features/node:1": { "version": "22" }
+  },
+  "forwardPorts": [8080, 5180],
+  "portsAttributes": {
+    "8080": { "label": "API server" },
+    "5180": { "label": "Web app" }
+  },
+  "postCreateCommand": "rustup target add wasm32-unknown-unknown && cargo install wasm-bindgen-cli --version 0.2.126 --locked && cargo install cargo-deny --locked && npm ci --prefix apps/tpt-app-bim-web",
+  "containerEnv": {
+    "TPT_DATABASE_URL": "postgres://tpt_app:tpt_app_dev@db:5432/tpt",
+    "TPT_MIGRATION_DATABASE_URL": "postgres://tpt_owner:tpt_owner_dev@db:5432/tpt",
+    "TPT_BLOB_DIR": "/workspaces/tpt-app-bim/.blobs",
+    "TPT_BIND": "0.0.0.0:8080",
+    "TPT_JWT_SECRET": "dev-only-secret-change-me-0123456789",
+    "TPT_JWT_ISSUER": "http://localhost:5180/dev"
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": ["rust-lang.rust-analyzer", "esbenp.prettier-vscode"]
+    }
+  }
+}

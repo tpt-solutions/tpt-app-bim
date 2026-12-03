@@ -330,6 +330,56 @@ async fn adapter_isolates_tenants() {
         viewed.viewpoint.as_deref(),
         Some(r#"{"camera":null,"section_height":2.5,"selected":[]}"#)
     );
+
+    // Rule set library (ADR-0019): versions are stored once, listed without bodies, and tenant scoped.
+    const RS_ID: &str = "00000000-0000-4000-8000-0000000000a1";
+    let stored = db
+        .insert_rule_set(
+            TENANT_A,
+            RS_ID,
+            PROJECT,
+            "acme/checks",
+            "1.0.0",
+            "Checks",
+            "convention",
+            "{\"meta\":{}}",
+            APPROVER,
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored.rule_set_id, "acme/checks");
+    assert_eq!(stored.body.as_deref(), Some("{\"meta\":{}}"));
+    let again = db
+        .insert_rule_set(
+            TENANT_A,
+            "00000000-0000-4000-8000-0000000000a2",
+            PROJECT,
+            "acme/checks",
+            "1.0.0",
+            "Checks",
+            "convention",
+            "{}",
+            APPROVER,
+        )
+        .await;
+    assert!(matches!(again, Err(DbError::Conflict)), "{again:?}");
+    let listed = db.list_rule_sets(TENANT_A, PROJECT).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(listed[0].body.is_none(), "listings carry no body");
+    assert!(db
+        .list_rule_sets(TENANT_B, PROJECT)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(db.get_rule_set(TENANT_B, RS_ID).await.unwrap().is_none());
+    assert_eq!(
+        db.get_rule_set(TENANT_A, RS_ID)
+            .await
+            .unwrap()
+            .and_then(|r| r.body)
+            .as_deref(),
+        Some("{\"meta\":{}}")
+    );
 }
 
 async fn reset_schema(config: &Config) {

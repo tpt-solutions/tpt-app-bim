@@ -611,6 +611,76 @@ impl Db {
         Ok(removed > 0)
     }
 
+    /// Store a rule set version. `Conflict` if this id and version are already stored: versions
+    /// are never replaced.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn insert_rule_set(
+        &self,
+        tenant: &str,
+        id: &str,
+        project_id: &str,
+        rule_set_id: &str,
+        version: &str,
+        title: &str,
+        source: &str,
+        body: &str,
+        created_by: &str,
+    ) -> Result<RuleSetRow, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let row = tx
+            .query_one(
+                &format!(
+                    "INSERT INTO rule_sets (id, project_id, rule_set_id, version, title, source, body, created_by)                      VALUES ($1::text::uuid, $2::text::uuid, $3, $4, $5, $6, $7, $8::text::uuid)                      RETURNING {RULE_SET_COLUMNS}"
+                ),
+                &[&id, &project_id, &rule_set_id, &version, &title, &source, &body, &created_by],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(rule_set_from_row(&row, true))
+    }
+
+    /// The project's rule sets, newest first. The bodies are not loaded.
+    pub async fn list_rule_sets(
+        &self,
+        tenant: &str,
+        project_id: &str,
+    ) -> Result<Vec<RuleSetRow>, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let rows = tx
+            .query(
+                &format!(
+                    "SELECT {RULE_SET_COLUMNS_NO_BODY} FROM rule_sets WHERE project_id = $1::text::uuid                      ORDER BY created_at DESC, id"
+                ),
+                &[&project_id],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(rows.iter().map(|r| rule_set_from_row(r, false)).collect())
+    }
+
+    /// One rule set, with its body. `None` if it is not visible to `tenant`.
+    pub async fn get_rule_set(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> Result<Option<RuleSetRow>, DbError> {
+        let mut client = self.checkout().await?;
+        let tx = client.transaction().await?;
+        set_tenant(&tx, tenant).await?;
+        let row = tx
+            .query_opt(
+                &format!("SELECT {RULE_SET_COLUMNS} FROM rule_sets WHERE id = $1::text::uuid"),
+                &[&id],
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(row.as_ref().map(|r| rule_set_from_row(r, true)))
+    }
+
     /// Unfinished checks of every tenant, through the owner-only recovery function (ADR-0013,
     /// migration 0009). No tenant is set: the function returns only ids, tenants and projects.
     pub async fn unfinished_clashes(&self) -> Result<Vec<UnfinishedClashRow>, DbError> {
@@ -695,6 +765,37 @@ async fn set_tenant(tx: &tokio_postgres::Transaction<'_>, tenant: &str) -> Resul
     tx.execute("SELECT set_config('app.tenant_id', $1, true)", &[&tenant])
         .await?;
     Ok(())
+}
+
+/// A stored rule set version. `body` is `None` in listings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSetRow {
+    pub id: String,
+    pub project_id: String,
+    pub rule_set_id: String,
+    pub version: String,
+    pub title: String,
+    pub source: String,
+    pub body: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+const RULE_SET_COLUMNS: &str = "id::text, project_id::text, rule_set_id, version, title, source, body,      created_by::text, created_at::text";
+const RULE_SET_COLUMNS_NO_BODY: &str = "id::text, project_id::text, rule_set_id, version, title, source,      NULL::text, created_by::text, created_at::text";
+
+fn rule_set_from_row(r: &tokio_postgres::Row, with_body: bool) -> RuleSetRow {
+    RuleSetRow {
+        id: r.get(0),
+        project_id: r.get(1),
+        rule_set_id: r.get(2),
+        version: r.get(3),
+        title: r.get(4),
+        source: r.get(5),
+        body: if with_body { Some(r.get(6)) } else { None },
+        created_by: r.get(7),
+        created_at: r.get(8),
+    }
 }
 
 /// A clash approval as stored.

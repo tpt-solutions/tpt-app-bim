@@ -76,14 +76,20 @@ impl ComplianceReport {
     }
 }
 
-/// Run a declarative rule set over one IFC model.
-///
-/// The rule set is parsed, its self-tests are run (the engine refuses a set without them, or
-/// one that fails them), and then its rules are applied to every element.
-pub fn check_compliance(
-    ifc_text: &str,
+/// What a rule set says about itself, once it has passed its self-tests.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSetInfo {
+    pub rule_set_id: String,
+    pub version: String,
+    pub title: String,
+    pub source: String,
+}
+
+/// Parse a rule set, run its self-tests and build its rules. This is the one definition of a valid
+/// rule set: the library stores only what passes it, and a check runs only what passes it.
+fn load_rule_set(
     rule_set_json: &str,
-) -> Result<ComplianceReport, AnalysisError> {
+) -> Result<(tpt_c_verify::RuleSet, RuleSetInfo), AnalysisError> {
     if rule_set_json.len() > MAX_RULE_SET_BYTES {
         return Err(AnalysisError::InvalidRuleSet(format!(
             "larger than {MAX_RULE_SET_BYTES} bytes"
@@ -97,6 +103,29 @@ pub fn check_compliance(
     let set = declared
         .build()
         .map_err(|e| AnalysisError::InvalidRuleSet(e.to_string()))?;
+    let info = RuleSetInfo {
+        rule_set_id: declared.meta.id.clone(),
+        version: declared.meta.version.clone(),
+        title: declared.meta.title.clone(),
+        source: declared.meta.source.clone(),
+    };
+    Ok((set, info))
+}
+
+/// Check a rule set without running it on a model: it must parse, pass its self-tests and build.
+pub fn validate_rule_set(rule_set_json: &str) -> Result<RuleSetInfo, AnalysisError> {
+    load_rule_set(rule_set_json).map(|(_, info)| info)
+}
+
+/// Run a declarative rule set over one IFC model.
+///
+/// The rule set is parsed, its self-tests are run (the engine refuses a set without them, or
+/// one that fails them), and then its rules are applied to every element.
+pub fn check_compliance(
+    ifc_text: &str,
+    rule_set_json: &str,
+) -> Result<ComplianceReport, AnalysisError> {
+    let (set, _) = load_rule_set(rule_set_json)?;
 
     let doc = tpt_c_ifc::parse(ifc_text).map_err(|e| AnalysisError::Unreadable(e.to_string()))?;
     let project =

@@ -77,6 +77,32 @@ cargo deny check
 ./scripts/check-workspace-members.sh
 ```
 
+Before you deploy, or when a deployment misbehaves, check it:
+
+```sh
+TPT_DATABASE_URL=... TPT_BLOB_DIR=... cargo run -p tpt-app-bim-server -- doctor
+```
+
+`doctor` checks the configuration, the database connection and role, the migrations, the app
+role's grants and that the blob store accepts writes. It prints one line per check and exits
+non-zero if any fails. It never prints the database URL. Set `TPT_MIGRATION_DATABASE_URL` for an
+exact migration check. Without it, the check looks at the newest tables and columns.
+
+Demo data: `cargo run -p tpt-app-bim-server -- seed` creates a project with two models and a finished clash check, through the server's own API handler. Run it with the database and blob store configured, then open the web app.
+
+Browser check: with the server and the web app running, and Chrome started with
+`--remote-debugging-port=9222`, run
+
+```sh
+TPT_TOKEN=$(cargo run -q -p tpt-app-bim-server -- dev-token) node scripts/browser-check/run.mjs
+```
+
+It seeds a project and two models, then drives the page (3D view, raising an issue from the view,
+clash check and approval, diff, rule check) and reports each step. Environment variables
+`APP_URL`, `API_URL` and `DEVTOOLS_URL` change the addresses.
+
+To run the quick checks on each commit: `git config core.hooksPath scripts/hooks`.
+
 Database tests run only when `TPT_TEST_DATABASE_URL` and `TPT_TEST_APP_DATABASE_URL` are set.
 Point them at a disposable database. The suite drops the `public` schema.
 

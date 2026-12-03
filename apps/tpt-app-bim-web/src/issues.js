@@ -54,6 +54,18 @@ export function IssuesPanel(props) {
   window.addEventListener("tpt:issue-created", onRaised);
   onCleanup(() => window.removeEventListener("tpt:issue-created", onRaised));
 
+  // Changes pushed over the project's socket (ADR-0020): another client created or changed an issue.
+  /** @param {Event} e */
+  const onPushed = (e) => {
+    const project = props.project;
+    const m = /** @type {CustomEvent} */ (e).detail;
+    if (!project) return;
+    const ours = m.project_id === project.id && String(m.type).startsWith("issue.");
+    if (ours || m.type === "resync") run(() => reload(project.id));
+  };
+  window.addEventListener("tpt:change", onPushed);
+  onCleanup(() => window.removeEventListener("tpt:change", onPushed));
+
   /** @param {() => Promise<void>} action */
   async function run(action) {
     setBusy(true);

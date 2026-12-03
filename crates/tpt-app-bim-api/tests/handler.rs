@@ -16,8 +16,8 @@ use tpt_app_bim_api::{
     handle, requeue_unfinished_clashes,
     store::{
         ApprovalRepo, BlobError, BlobStore, ClashApproval, ClashRecord, ClashRepo, IssuePatch,
-        IssueRecord, IssueRepo, ModelRecord, ModelRepo, NewIssue, NewModel, ProjectRecord,
-        ProjectRepo, RepoError, UnfinishedClash,
+        IssueRecord, IssueRepo, ModelRecord, ModelRepo, NewIssue, NewModel, NewRuleSet,
+        ProjectRecord, ProjectRepo, RepoError, RuleSetRecord, RuleSetRepo, UnfinishedClash,
     },
     ClashJob, ClashQueue, Services, Unconfigured,
 };
@@ -73,6 +73,8 @@ struct FakeRepo {
     clashes: Mutex<Vec<(String, ClashRecord)>>,
     /// (owning tenant, record)
     approvals: Mutex<Vec<(String, ClashApproval)>>,
+    /// (owning tenant, record)
+    rule_sets: Mutex<Vec<(String, RuleSetRecord)>>,
 }
 
 impl FakeRepo {
@@ -221,6 +223,7 @@ impl Fake {
                 issues: Mutex::new(Vec::new()),
                 clashes: Mutex::new(Vec::new()),
                 approvals: Mutex::new(Vec::new()),
+                rule_sets: Mutex::new(Vec::new()),
             },
             ids: AtomicU64::new(1),
             max_upload: 64 * 1024 * 1024,
@@ -253,12 +256,17 @@ impl Services for Fake {
     type Issues = FakeRepo;
     type Clashes = FakeRepo;
     type Approvals = FakeRepo;
+    type RuleSets = FakeRepo;
 
     fn clashes(&self) -> &FakeRepo {
         &self.models
     }
 
     fn approvals(&self) -> &FakeRepo {
+        &self.models
+    }
+
+    fn rule_sets(&self) -> &FakeRepo {
         &self.models
     }
 
@@ -1396,6 +1404,60 @@ async fn gltf_export_reports_a_missing_stored_file_as_internal() {
     );
 }
 
+impl RuleSetRepo for FakeRepo {
+    async fn insert(&self, tenant: &str, r: &NewRuleSet) -> Result<RuleSetRecord, RepoError> {
+        if !self.owns(tenant, &r.project_id) {
+            return Err(RepoError::NotVisible);
+        }
+        let mut stored = self.rule_sets.lock().unwrap();
+        if stored.iter().any(|(t, s)| {
+            t == tenant
+                && s.project_id == r.project_id
+                && s.rule_set_id == r.rule_set_id
+                && s.version == r.version
+        }) {
+            return Err(RepoError::Conflict);
+        }
+        let record = RuleSetRecord {
+            id: r.id.clone(),
+            project_id: r.project_id.clone(),
+            rule_set_id: r.rule_set_id.clone(),
+            version: r.version.clone(),
+            title: r.title.clone(),
+            source: r.source.clone(),
+            body: Some(r.body.clone()),
+            created_by: r.created_by.clone(),
+            created_at: "2026-12-04T00:00:00Z".into(),
+        };
+        stored.push((tenant.to_string(), record.clone()));
+        Ok(record)
+    }
+
+    async fn list(&self, tenant: &str, project_id: &str) -> Result<Vec<RuleSetRecord>, RepoError> {
+        Ok(self
+            .rule_sets
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(t, s)| t == tenant && s.project_id == project_id)
+            .map(|(_, s)| RuleSetRecord {
+                body: None,
+                ..s.clone()
+            })
+            .collect())
+    }
+
+    async fn get(&self, tenant: &str, id: &str) -> Result<Option<RuleSetRecord>, RepoError> {
+        Ok(self
+            .rule_sets
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(t, s)| t == tenant && s.id == id)
+            .map(|(_, s)| s.clone()))
+    }
+}
+
 impl ApprovalRepo for FakeRepo {
     async fn list(&self, tenant: &str, project_id: &str) -> Result<Vec<ClashApproval>, RepoError> {
         if !self.owns(tenant, project_id) {
@@ -2309,4 +2371,382 @@ async fn issue_keeps_the_viewpoint_it_was_raised_from() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+/// A model's element index lists its elements in glTF order with their ids, for its tenant only.
+#[tokio::test]
+async fn model_elements_list_ids_in_gltf_order() {
+    let svc = Fake::new();
+    let (_, up) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let model = first_id(&up);
+    let uri = format!("/api/v1/projects/{PROJECT_A}/models/{model}/elements");
+
+    let (status, body) = send(
+        Some(&svc),
+        Method::GET,
+        &uri,
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body.starts_with(r#"[{"index":0,"element":""#), "{body}");
+    assert!(body.contains(r#""name":"Window wall""#), "{body}");
+    assert!(body.contains(r#""index":1,"element""#), "{body}");
+
+    let (status, _) = send(
+        Some(&svc),
+        Method::GET,
+        &uri,
+        Some(token(TENANT_B)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A viewpoint selection can carry the element id, and a malformed id is refused.
+#[tokio::test]
+async fn viewpoint_selection_keeps_the_element_id() {
+    let svc = Fake::new();
+    let body = json_body(&format!(
+        r#"{{"title":"Wall","viewpoint":{{"selected":[{{"name":"Window wall","category":"Wall","element":"{ELEMENT_A}"}}]}}}}"#
+    ));
+    let (status, created) = send(
+        Some(&svc),
+        Method::POST,
+        &issues_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        body,
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert!(
+        created.contains(&format!(r#""element":"{ELEMENT_A}""#)),
+        "{created}"
+    );
+
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &issues_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        json_body(r#"{"title":"Wall","viewpoint":{"selected":[{"name":"w","category":"Wall","element":"not-an-id"}]}}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+// ---- Rule set library (ADR-0019) ----
+
+fn rule_sets_uri(project: &str) -> String {
+    format!("/api/v1/projects/{project}/rule-sets")
+}
+
+/// A stored rule set is validated, listed without its body, and run over a model by its id. Its
+/// versions are never replaced, and another tenant cannot see or use it.
+#[tokio::test]
+async fn rule_set_library_stores_lists_and_runs_versions() {
+    let svc = Fake::new();
+
+    let (status, stored) = send(
+        Some(&svc),
+        Method::POST,
+        &rule_sets_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXAMPLE_RULES.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{stored}");
+    assert!(
+        stored.contains(r#""rule_set_id":"test/volume""#),
+        "{stored}"
+    );
+    assert!(stored.contains(r#""version":"1.0.0""#), "{stored}");
+    let rule_id = first_id(&stored);
+
+    // The same id and version again is a conflict, not a replacement.
+    let (status, again) = send(
+        Some(&svc),
+        Method::POST,
+        &rule_sets_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXAMPLE_RULES.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+
+    // A rule set that fails its own self-test is not stored.
+    let wrong = EXAMPLE_RULES.replace("\"expect_failed\": 1", "\"expect_failed\": 4");
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &rule_sets_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        wrong.into_bytes(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+
+    let (status, list) = send(
+        Some(&svc),
+        Method::GET,
+        &rule_sets_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(list.contains("test/volume"), "{list}");
+    assert!(!list.contains("samples"), "bodies are not listed: {list}");
+
+    // Run the stored version over a model of the project.
+    let (_, up) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let model = first_id(&up);
+    let run = format!("/api/v1/projects/{PROJECT_A}/models/{model}/compliance/{rule_id}");
+    let (status, report) = send(
+        Some(&svc),
+        Method::POST,
+        &run,
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert!(
+        report.contains(r#""rule_set":{"id":"test/volume""#),
+        "{report}"
+    );
+
+    // Another tenant sees nothing, cannot store into this project, and cannot run the rule set.
+    let (_, other_list) = send(
+        Some(&svc),
+        Method::GET,
+        &rule_sets_uri(PROJECT_A),
+        Some(token(TENANT_B)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(other_list, "[]");
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &rule_sets_uri(PROJECT_A),
+        Some(token(TENANT_B)),
+        EXAMPLE_RULES.as_bytes().to_vec(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &run,
+        Some(token(TENANT_B)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // A stored id under another project is not found either.
+    let elsewhere =
+        format!("/api/v1/projects/{UNKNOWN_PROJECT}/models/{model}/compliance/{rule_id}");
+    let (status, _) = send(
+        Some(&svc),
+        Method::POST,
+        &elsewhere,
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// The element index is served from the cache on a repeat request, and it is the same document.
+#[tokio::test]
+async fn model_elements_repeat_requests_are_identical() {
+    let svc = Fake::new();
+    let (_, up) = send(
+        Some(&svc),
+        Method::POST,
+        &upload_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        EXTRUDED.to_vec(),
+    )
+    .await;
+    let uri = format!(
+        "/api/v1/projects/{PROJECT_A}/models/{}/elements",
+        first_id(&up)
+    );
+    let (_, first) = send(
+        Some(&svc),
+        Method::GET,
+        &uri,
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    let (status, second) = send(
+        Some(&svc),
+        Method::GET,
+        &uri,
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first, second);
+    // The other tenant still gets nothing, cached or not.
+    let (status, _) = send(
+        Some(&svc),
+        Method::GET,
+        &uri,
+        Some(token(TENANT_B)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A repeated diff of the same two files returns the same document, from the cache.
+#[tokio::test]
+async fn diff_repeat_requests_are_identical() {
+    let svc = Fake::new();
+    let mut ids = Vec::new();
+    for _ in 0..2 {
+        let (_, up) = send(
+            Some(&svc),
+            Method::POST,
+            &upload_uri(PROJECT_A),
+            Some(token(TENANT_A)),
+            EXTRUDED.to_vec(),
+        )
+        .await;
+        ids.push(first_id(&up));
+    }
+    let uri = format!(
+        "/api/v1/projects/{PROJECT_A}/models/{}/diff/{}",
+        ids[0], ids[1]
+    );
+    let (_, first) = send(
+        Some(&svc),
+        Method::GET,
+        &uri,
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    let (status, second) = send(
+        Some(&svc),
+        Method::GET,
+        &uri,
+        Some(token(TENANT_A)),
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(first, second);
+}
+
+// ---- Live updates socket (ADR-0020) ----
+
+fn sync_request(project: &str, protocols: &str, upgrade: bool) -> Request<Full<Bytes>> {
+    let mut b = Request::builder()
+        .method(Method::GET)
+        .uri(format!("/api/v1/projects/{project}/sync"));
+    if upgrade {
+        b = b
+            .header(header::CONNECTION, "Upgrade")
+            .header(header::UPGRADE, "websocket")
+            .header("sec-websocket-version", "13")
+            .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==");
+    }
+    if !protocols.is_empty() {
+        b = b.header("sec-websocket-protocol", protocols);
+    }
+    b.body(Full::new(Bytes::new())).unwrap()
+}
+
+/// The raw token of a test caller, as a WebSocket client offers it.
+fn raw_token(tenant: &str) -> String {
+    token(tenant).trim_start_matches("Bearer ").to_string()
+}
+
+/// The upgrade handshake checks the upgrade headers, the token and the project's tenant before it
+/// switches protocols, and answers with the RFC 6455 accept key.
+#[tokio::test]
+async fn sync_socket_upgrade_is_checked_before_switching_protocols() {
+    let svc = Fake::new();
+    let uri_project = PROJECT_A;
+
+    // Not an upgrade request.
+    let res = handle(Some(&svc), sync_request(uri_project, "", false)).await;
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // An upgrade without a token offered.
+    let res = handle(Some(&svc), sync_request(uri_project, "tpt.sync", true)).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+
+    // Another tenant's project is not found.
+    let offered = format!("tpt.sync, bearer.{}", raw_token(TENANT_B));
+    let res = handle(Some(&svc), sync_request(uri_project, &offered, true)).await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+    // The owner gets the switch, with the accept key and the subprotocol.
+    let offered = format!("tpt.sync, bearer.{}", raw_token(TENANT_A));
+    let res = handle(Some(&svc), sync_request(uri_project, &offered, true)).await;
+    assert_eq!(res.status(), StatusCode::SWITCHING_PROTOCOLS);
+    assert_eq!(
+        res.headers().get("sec-websocket-accept").unwrap(),
+        "s3pPLMBiTxaQ9kYGzzhZRbK+xOo="
+    );
+    assert_eq!(
+        res.headers().get("sec-websocket-protocol").unwrap(),
+        "tpt.sync"
+    );
+}
+
+/// A change to an issue is published to the project's socket channel.
+#[tokio::test]
+async fn issue_changes_are_published_to_the_project_channel() {
+    let svc = Fake::new();
+    let mut rx = tpt_app_bim_api::sync::shared().subscribe(PROJECT_A);
+    let (status, body) = send(
+        Some(&svc),
+        Method::POST,
+        &issues_uri(PROJECT_A),
+        Some(token(TENANT_A)),
+        json_body(r#"{"title":"Live"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = first_id(&body);
+    // The hub is shared by the tests in this binary, so other changes may arrive first.
+    let mut found = None;
+    for _ in 0..50 {
+        let message = rx.recv().await.expect("the channel stays open");
+        if message.contains(r#""type":"issue.created""#)
+            && message.contains(&format!(r#""id":"{id}""#))
+        {
+            found = Some(message);
+            break;
+        }
+    }
+    assert!(
+        found.is_some(),
+        "the issue.created change was not published"
+    );
 }

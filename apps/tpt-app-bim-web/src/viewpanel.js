@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 // The 3D panel: loads the selected model's glTF, shows the element under the pointer, and
 // cuts the model with a horizontal section plane. Props are accessors so the panel reacts to changes.
-import { createEffect, createSignal, Show } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import h from "solid-js/h";
 import { api, ApiError } from "./api.js";
 import { readParts } from "./gltf.js";
@@ -29,6 +29,8 @@ export function ViewPanel(props) {
   let canvas;
   /** @type {Viewer | null} */
   let viewer = null;
+  /** Element id of each glTF node, in node order, for the model on screen. Empty if unknown. */
+  let elementIds = /** @type {string[]} */ ([]);
 
   /** @returns {Viewer | null} */
   function ensureViewer() {
@@ -36,7 +38,12 @@ export function ViewPanel(props) {
     if (!canvas) return null;
     try {
       viewer = new Viewer(canvas);
-      viewer.onSelect = (part) => setPicked(part ? { name: part.name, category: part.category } : null);
+      viewer.onSelect = (part) =>
+        setPicked(
+          part
+            ? { name: part.name, category: part.category, element: elementIds[viewer?.selected ?? -1] ?? null }
+            : null,
+        );
       return viewer;
     } catch (e) {
       setStatus(describe(e));
@@ -61,6 +68,9 @@ export function ViewPanel(props) {
         const parts = readParts(doc);
         v.load(parts);
         v.setSection(null);
+        // The element index maps each node to its element id. Use it only if it lines up with the nodes.
+        const index = await api.modelElements(token, model.project_id, model.id).catch(() => null);
+        elementIds = index && index.length === parts.length ? index.map((e) => e.element) : [];
         setZMin(v.bounds.min[2]);
         setZMax(v.bounds.max[2]);
         setStatus(
@@ -73,6 +83,21 @@ export function ViewPanel(props) {
       }
     })();
   });
+
+  // The clash review asks for pairs to be shown. Highlight the ones on the model on screen.
+  /** @param {Event} e */
+  const onHighlight = (e) => {
+    const ids = /** @type {CustomEvent} */ (e).detail?.elementIds ?? [];
+    const indices = ids.map((/** @type {string} */ id) => elementIds.indexOf(id)).filter((i) => i >= 0);
+    viewer?.mark(indices);
+    setStatus(
+      indices.length > 0
+        ? `Highlighting ${indices.length} element(s) in the 3D view.`
+        : "None of those elements is in the model on screen.",
+    );
+  };
+  window.addEventListener("tpt:highlight", onHighlight);
+  onCleanup(() => window.removeEventListener("tpt:highlight", onHighlight));
 
   /** @param {number | null} value */
   const cut = (value) => {
@@ -92,7 +117,7 @@ export function ViewPanel(props) {
     const viewpoint = {
       camera: { target: [...v.target], yaw: v.yaw, pitch: v.pitch, distance: v.dist },
       section_height: v.section ? v.section.z : null,
-      selected: element ? [{ name: element.name, category: element.category }] : [],
+      selected: element ? [{ name: element.name, category: element.category, element: element.element }] : [],
     };
     try {
       await api.createIssue(token, model.project_id, title, viewpoint);
@@ -138,6 +163,17 @@ export function ViewPanel(props) {
         "button",
         { disabled: () => !props.token || !props.model, onClick: raiseIssue },
         "Raise issue from this view",
+      ),
+      h(
+        "button",
+        {
+          class: "plain",
+          onClick: () => {
+            viewer?.clearMarks();
+            setStatus("");
+          },
+        },
+        "Clear highlight",
       ),
     ),
     h("p", { role: "status", class: "muted" }, () => status()),

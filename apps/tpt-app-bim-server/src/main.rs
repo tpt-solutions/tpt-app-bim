@@ -9,8 +9,10 @@
 
 mod blob_dir;
 mod config;
+mod doctor;
 #[cfg(test)]
 mod e2e;
+mod seed;
 mod services;
 mod sweep;
 
@@ -99,6 +101,17 @@ async fn run_migrations() -> io::Result<()> {
     for version in applied {
         eprintln!("applied {version}");
     }
+    // With TPT_APP_ROLE set, grant the application role what it needs, so a deployment cannot
+    // leave it out (runbook, *Database grants*). Without it, the grants are made by hand.
+    if let Ok(role) = std::env::var("TPT_APP_ROLE") {
+        let sql = migrate::app_role_grants(&role)
+            .map_err(|m| io::Error::new(io::ErrorKind::InvalidInput, m))?;
+        client
+            .batch_execute(&sql)
+            .await
+            .map_err(|e| io::Error::other(format!("granting the app role: {e}")))?;
+        eprintln!("granted the application tables to {role}");
+    }
     Ok(())
 }
 
@@ -167,6 +180,23 @@ async fn main() -> io::Result<()> {
         Some("migrate") => return run_migrations().await,
         Some("sweep") => return run_sweep().await,
         Some("dev-token") => return run_dev_token(&args[1..]),
+        Some("seed") => {
+            let cfg = config::from_lookup(|k| std::env::var(k).ok())
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+            let services = cfg.services.ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "seed needs the database and a blob store configured",
+                )
+            })?;
+            return seed::run(&services, DEV_TENANT, DEV_USER)
+                .await
+                .map_err(io::Error::other);
+        }
+        Some("doctor") => {
+            let ok = doctor::run(|k| std::env::var(k).ok()).await;
+            std::process::exit(if ok { 0 } else { 1 });
+        }
         _ => {}
     }
 
@@ -217,6 +247,7 @@ async fn main() -> io::Result<()> {
             });
             if let Err(err) = http1::Builder::new()
                 .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
                 .await
             {
                 eprintln!("connection error: {err}");

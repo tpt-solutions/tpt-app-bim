@@ -49,6 +49,71 @@ async function call(path, { method = "GET", token, body, contentType }) {
 }
 
 export const api = {
+  /** Clash checks of a project, newest first in the API's order. @param {string} token @param {string} projectId */
+  listClashes: (token, projectId) => call(`/api/v1/projects/${projectId}/clash-checks`, { token }),
+
+  /** Start a check between two models. Returns the check as `pending`. */
+  createClash: (token, projectId, modelA, modelB, tolerance) =>
+    call(`/api/v1/projects/${projectId}/clash-checks`, {
+      method: "POST",
+      token,
+      body: JSON.stringify({ model_a: modelA, model_b: modelB, tolerance }),
+      contentType: "application/json",
+    }),
+
+  /** One check, for polling. @param {string} token @param {string} projectId @param {string} checkId */
+  getClash: (token, projectId, checkId) => call(`/api/v1/projects/${projectId}/clash-checks/${checkId}`, { token }),
+
+  /** The pairs of a completed check, each with its approval. */
+  clashResults: (token, projectId, checkId) =>
+    call(`/api/v1/projects/${projectId}/clash-checks/${checkId}/results`, { token }),
+
+  /** @param {string} token @param {string} projectId */
+  listApprovals: (token, projectId) => call(`/api/v1/projects/${projectId}/clash-approvals`, { token }),
+
+  /** Approve a pair of elements, with an optional reason. @param {string} token @param {string} projectId @param {string} a @param {string} b @param {string | null} reason */
+  approve: (token, projectId, a, b, reason) =>
+    call(`/api/v1/projects/${projectId}/clash-approvals/${a}/${b}`, {
+      method: "PUT",
+      token,
+      body: JSON.stringify(reason ? { reason } : {}),
+      contentType: "application/json",
+    }),
+
+  /** Withdraw an approval. @param {string} token @param {string} projectId @param {string} a @param {string} b */
+  withdrawApproval: (token, projectId, a, b) =>
+    call(`/api/v1/projects/${projectId}/clash-approvals/${a}/${b}`, { method: "DELETE", token }),
+
+  /** What changed between two models of the project. @param {string} token @param {string} projectId @param {string} base @param {string} compare */
+  diffModels: (token, projectId, base, compare) =>
+    call(`/api/v1/projects/${projectId}/models/${base}/diff/${compare}`, { token }),
+
+  /** The project's stored rule set versions, without bodies. @param {string} token @param {string} projectId */
+  listRuleSets: (token, projectId) => call(`/api/v1/projects/${projectId}/rule-sets`, { token }),
+
+  /** Store a rule set (JSON text) as a new version. A stored version is never replaced (409).
+   * @param {string} token @param {string} projectId @param {string} ruleSetJson */
+  saveRuleSet: (token, projectId, ruleSetJson) =>
+    call(`/api/v1/projects/${projectId}/rule-sets`, {
+      method: "POST",
+      token,
+      body: ruleSetJson,
+      contentType: "application/json",
+    }),
+
+  /** Run a stored rule set over one model. @param {string} token @param {string} projectId @param {string} modelId @param {string} ruleSetId */
+  checkStoredCompliance: (token, projectId, modelId, ruleSetId) =>
+    call(`/api/v1/projects/${projectId}/models/${modelId}/compliance/${ruleSetId}`, { method: "POST", token }),
+
+  /** Run a declarative rule set (JSON text) over one model. @param {string} token @param {string} projectId @param {string} modelId @param {string} ruleSetJson */
+  checkCompliance: (token, projectId, modelId, ruleSetJson) =>
+    call(`/api/v1/projects/${projectId}/models/${modelId}/compliance`, {
+      method: "POST",
+      token,
+      body: ruleSetJson,
+      contentType: "application/json",
+    }),
+
   /** @param {string} token */
   listProjects: (token) => call("/api/v1/projects", { token }),
 
@@ -63,6 +128,13 @@ export const api = {
 
   /** @param {string} token @param {string} projectId */
   listModels: (token, projectId) => call(`/api/v1/projects/${projectId}/models`, { token }),
+
+  /**
+   * The model's elements in glTF node order, with their ids. Node i of the glTF is entry i.
+   * @param {string} token @param {string} projectId @param {string} modelId
+   * @returns {Promise<{ index: number, element: string, name: string, category: string }[]>}
+   */
+  modelElements: (token, projectId, modelId) => call(`/api/v1/projects/${projectId}/models/${modelId}/elements`, { token }),
 
   /** glTF JSON for one model. @param {string} token @param {string} projectId @param {string} modelId */
   modelGltf: (token, projectId, modelId) =>

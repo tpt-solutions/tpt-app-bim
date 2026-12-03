@@ -3,12 +3,14 @@
 // preview an IFC file in the browser, and upload it.
 //
 // The token lives only in this component's memory. It is never written to storage.
-import { createSignal, Show } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import h from "solid-js/h";
 import { api, ApiError } from "./api.js";
 import { previewIfc } from "./wasm.js";
 import { ViewPanel } from "./viewpanel.js";
 import { IssuesPanel } from "./issues.js";
+import { ReviewPanel } from "./reviewpanel.js";
+import { connectSync } from "./sync.js";
 
 /** @param {unknown} e */
 function describe(e) {
@@ -46,6 +48,28 @@ export function App() {
       setBusy(false);
     }
   }
+
+  // Live updates for the open project (ADR-0020). The socket is open while a project is selected
+  // and a token is set. A model that became ready, or a fall-behind notice, reloads the model list.
+  createEffect(() => {
+    const project = selected();
+    const t = token();
+    if (!project || !t) return;
+    const stop = connectSync(t, project.id);
+    /** @param {Event} e */
+    const onChange = (e) => {
+      const m = /** @type {CustomEvent} */ (e).detail;
+      if (m.project_id !== project.id && m.type !== "resync") return;
+      if (m.type === "model.ready" || m.type === "resync") {
+        api.listModels(t, project.id).then(setModels).catch(() => {});
+      }
+    };
+    window.addEventListener("tpt:change", onChange);
+    onCleanup(() => {
+      stop();
+      window.removeEventListener("tpt:change", onChange);
+    });
+  });
 
   const loadProjects = () =>
     run(async () => {
@@ -258,6 +282,7 @@ export function App() {
         ),
         h(ViewPanel, { token: () => token(), model: () => viewing() }),
         h(IssuesPanel, { token: () => token(), project: () => selected() }),
+        h(ReviewPanel, { token: () => token(), project: () => selected(), models: () => models() }),
       ),
     ),
 

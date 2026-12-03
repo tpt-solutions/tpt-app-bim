@@ -22,7 +22,9 @@ publish = false
 
 [workspace.dependencies]
 # Spec §4: only rt, net, sync, macros for tokio; no default features.
-tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "macros"] }
+tokio = { version = "1", default-features = false, features = ["rt", "net", "sync", "macros", "io-util"] }
+# SHA-1 for the WebSocket accept key (RFC 6455). MIT OR Apache-2.0. ADR-0020.
+sha1 = "0.10"
 # HTTP on hyper directly. axum is excluded: axum 0.8 unconditionally depends on
 # sync_wrapper, which is Apache-2.0-only and fails the hard license constraint.
 hyper = { version = "1", default-features = false, features = ["http1", "client", "server"] }

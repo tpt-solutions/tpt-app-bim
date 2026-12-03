@@ -7,7 +7,7 @@
 
 use std::fmt;
 
-use tpt_c_bcf::{BcfComment, BcfMarkup, BcfTopic, TopicStatus};
+use tpt_c_bcf::{BcfComment, BcfMarkup, BcfTopic, BcfViewpoint, TopicStatus};
 
 use crate::store::IssueRecord;
 
@@ -65,6 +65,11 @@ pub fn import(xml: &str) -> Result<Imported, ImportError> {
 /// Render an issue as a BCF markup document. The topic guid is the imported guid if there is one,
 /// otherwise the issue id. Comments and viewpoints are empty, because they are not stored yet.
 pub fn export(issue: &IssueRecord) -> String {
+    markup_for(issue, None)
+}
+
+/// The topic markup, with one `Viewpoint` reference when a viewpoint file accompanies it.
+fn markup_for(issue: &IssueRecord, viewpoint_guid: Option<&str>) -> String {
     let status = match issue.status.as_str() {
         "in_progress" => TopicStatus::InProgress,
         "resolved" => TopicStatus::Resolved,
@@ -86,9 +91,57 @@ pub fn export(issue: &IssueRecord) -> String {
             description: issue.description.clone(),
         },
         comments: Vec::<BcfComment>::new(),
-        viewpoints: Vec::new(),
+        viewpoints: viewpoint_guid
+            .map(|guid| {
+                vec![BcfViewpoint {
+                    guid: guid.to_string(),
+                    description: None,
+                    snapshot: None,
+                }]
+            })
+            .unwrap_or_default(),
     };
     markup.to_xml()
+}
+
+/// The issue's camera as a BCF 2.1 VisualizationInfo document, if it has one. The viewer orbits
+/// `target` at `distance`, with `yaw` and `pitch` and Z up, in IFC coordinates. The BCF camera sits
+/// at that eye and looks at the target. The viewer's field of view is 45 degrees.
+///
+/// Selections are not written: a selection needs the IFC GlobalId, and the viewpoint keeps element
+/// ids, which are not GlobalIds. The guid is the issue id.
+pub fn viewpoint_file(issue: &IssueRecord) -> Option<(String, String)> {
+    let text = issue.viewpoint.as_deref()?;
+    let viewpoint = crate::payload::Viewpoint::from_json_text(text).ok()?;
+    let camera = viewpoint.camera?;
+    let guid = issue.id.clone();
+    Some((guid.clone(), visualization_info(&guid, &camera)))
+}
+
+/// The VisualizationInfo XML for a camera. See [`viewpoint_file`].
+pub fn visualization_info(guid: &str, camera: &crate::payload::Camera) -> String {
+    let [tx, ty, tz] = camera.target;
+    let (cos_p, sin_p) = (camera.pitch.cos(), camera.pitch.sin());
+    // Unit vector from the target towards the eye.
+    let away = [cos_p * camera.yaw.cos(), cos_p * camera.yaw.sin(), sin_p];
+    let eye = [
+        tx + camera.distance * away[0],
+        ty + camera.distance * away[1],
+        tz + camera.distance * away[2],
+    ];
+    let direction = [-away[0], -away[1], -away[2]];
+    let vector = |tag: &str, v: [f64; 3]| {
+        format!(
+            "    <{tag}><X>{}</X><Y>{}</Y><Z>{}</Z></{tag}>\n",
+            v[0], v[1], v[2]
+        )
+    };
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<VisualizationInfo Guid=\"{guid}\">\n  <PerspectiveCamera>\n{}{}{}    <FieldOfView>45</FieldOfView>\n  </PerspectiveCamera>\n</VisualizationInfo>\n",
+        vector("CameraViewPoint", eye),
+        vector("CameraDirection", direction),
+        vector("CameraUpVector", [0.0, 0.0, 1.0]),
+    )
 }
 
 /// Largest `.bcfzip` accepted on import.
@@ -123,12 +176,22 @@ pub fn export_container(issues: &[IssueRecord]) -> Result<Vec<u8>, String> {
         .write_all(VERSION_XML.as_bytes())
         .map_err(|e| e.to_string())?;
     for issue in issues {
+        let view = viewpoint_file(issue);
+        let markup = markup_for(issue, view.as_ref().map(|(guid, _)| guid.as_str()));
         writer
             .start_file(format!("{}/markup.bcf", topic_guid(issue)), options)
             .map_err(|e| e.to_string())?;
         writer
-            .write_all(export(issue).as_bytes())
+            .write_all(markup.as_bytes())
             .map_err(|e| e.to_string())?;
+        if let Some((guid, xml)) = view {
+            writer
+                .start_file(format!("{}/{guid}.bcfv", topic_guid(issue)), options)
+                .map_err(|e| e.to_string())?;
+            writer
+                .write_all(xml.as_bytes())
+                .map_err(|e| e.to_string())?;
+        }
     }
     writer
         .finish()
@@ -270,5 +333,88 @@ mod tests {
         assert!(matches!(import("not xml"), Err(ImportError::Malformed(_))));
         let unknown = SAMPLE.replace("in_progress", "on_hold");
         assert!(matches!(import(&unknown), Err(ImportError::UnknownStatus(s)) if s == "on_hold"));
+    }
+}
+
+#[cfg(test)]
+mod viewpoint_export_tests {
+    use super::*;
+    use std::io::{Cursor, Read};
+
+    const ISSUE: &str = "00000000-0000-4000-8000-0000000000c1";
+
+    fn issue(viewpoint: Option<&str>) -> IssueRecord {
+        IssueRecord {
+            id: ISSUE.into(),
+            project_id: "00000000-0000-0000-0000-000000000010".into(),
+            title: "Door clashes with beam".into(),
+            status: "open".into(),
+            assigned_to: None,
+            created_by: "00000000-0000-0000-0000-0000000000e1".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            description: None,
+            bcf_guid: None,
+            viewpoint: viewpoint.map(str::to_string),
+        }
+    }
+
+    const LOOKING_EAST: &str = r#"{"camera":{"target":[1,2,3],"yaw":0,"pitch":0,"distance":10},"section_height":null,"selected":[]}"#;
+
+    #[test]
+    fn the_camera_sits_at_the_eye_and_looks_at_the_target() {
+        // Yaw 0 and pitch 0: the eye is 10 m east of the target, looking west (BCF direction -X).
+        let (guid, xml) = viewpoint_file(&issue(Some(LOOKING_EAST))).expect("has a camera");
+        assert_eq!(guid, ISSUE);
+        assert!(
+            xml.contains("<CameraViewPoint><X>11</X><Y>2</Y><Z>3</Z></CameraViewPoint>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<CameraDirection><X>-1</X>"), "{xml}");
+        assert!(
+            xml.contains("<CameraUpVector><X>0</X><Y>0</Y><Z>1</Z></CameraUpVector>"),
+            "{xml}"
+        );
+        assert!(xml.contains("<FieldOfView>45</FieldOfView>"), "{xml}");
+    }
+
+    #[test]
+    fn an_issue_without_a_camera_has_no_viewpoint_file() {
+        assert!(viewpoint_file(&issue(None)).is_none());
+        let selection_only = r#"{"camera":null,"section_height":null,"selected":[]}"#;
+        assert!(viewpoint_file(&issue(Some(selection_only))).is_none());
+    }
+
+    #[test]
+    fn the_container_carries_the_viewpoint_and_the_engine_reads_its_reference() {
+        let bytes = export_container(&[issue(Some(LOOKING_EAST))]).unwrap();
+        let mut archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        let names: Vec<String> = archive
+            .file_names()
+            .map(|n| n.expect("entry names are valid").into_owned())
+            .collect();
+        assert!(names.contains(&format!("{ISSUE}/markup.bcf")), "{names:?}");
+        assert!(
+            names.contains(&format!("{ISSUE}/{ISSUE}.bcfv")),
+            "{names:?}"
+        );
+
+        let mut markup = String::new();
+        archive
+            .by_name(&format!("{ISSUE}/markup.bcf"))
+            .unwrap()
+            .read_to_string(&mut markup)
+            .unwrap();
+        // The engine's own reader accepts the markup, and finds the viewpoint it refers to.
+        let parsed = tpt_c_bcf::BcfMarkup::from_xml(&markup).expect("engine reads the markup");
+        assert_eq!(parsed.viewpoints.len(), 1);
+        assert_eq!(parsed.viewpoints[0].guid, ISSUE);
+    }
+
+    #[test]
+    fn a_container_without_cameras_is_unchanged_in_shape() {
+        let bytes = export_container(&[issue(None)]).unwrap();
+        let archive = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        assert_eq!(archive.len(), 2, "version and one markup document");
     }
 }

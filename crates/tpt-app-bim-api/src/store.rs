@@ -205,6 +205,57 @@ pub struct ClashRecord {
     pub completed_at: Option<String>,
 }
 
+/// A stored rule set version (ADR-0019). `body` is only loaded when a check needs it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleSetRecord {
+    pub id: String,
+    pub project_id: String,
+    /// The rule set's own id, as written in its `meta`. It is not unique: versions share it.
+    pub rule_set_id: String,
+    pub version: String,
+    pub title: String,
+    pub source: String,
+    pub body: Option<String>,
+    pub created_by: String,
+    pub created_at: String,
+}
+
+/// A rule set version to store. The caller has validated it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewRuleSet {
+    pub id: String,
+    pub project_id: String,
+    pub rule_set_id: String,
+    pub version: String,
+    pub title: String,
+    pub source: String,
+    pub body: String,
+    pub created_by: String,
+}
+
+/// Rule set library port. Every call is scoped to one tenant.
+pub trait RuleSetRepo: Send + Sync {
+    /// Stores a version. Fails with `NotVisible` if the project is not the tenant's, and with
+    /// `Conflict` if this rule set id and version are already stored. Versions are never replaced.
+    fn insert(
+        &self,
+        tenant: &str,
+        rule_set: &NewRuleSet,
+    ) -> impl Future<Output = Result<RuleSetRecord, RepoError>> + Send;
+    /// The project's versions, newest first, without bodies.
+    fn list(
+        &self,
+        tenant: &str,
+        project_id: &str,
+    ) -> impl Future<Output = Result<Vec<RuleSetRecord>, RepoError>> + Send;
+    /// One version with its body. `None` if it is not visible to the tenant.
+    fn get(
+        &self,
+        tenant: &str,
+        id: &str,
+    ) -> impl Future<Output = Result<Option<RuleSetRecord>, RepoError>> + Send;
+}
+
 /// A clash a reviewer has accepted. It is keyed by the pair of element ids, not by a check, so
 /// it applies to every check of the project that finds the pair (ADR-0016).
 #[derive(Debug, Clone, PartialEq, Eq)]

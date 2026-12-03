@@ -140,6 +140,68 @@ pub fn export(ifc_text: &str) -> Result<String, ExportError> {
     gltf.to_json().map_err(ExportError::from)
 }
 
+/// One exported element, in the order its glTF node appears (ADR-0018).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ElementEntry {
+    /// Position of the element's node among the mesh nodes, from 0.
+    pub index: usize,
+    pub element: String,
+    pub name: String,
+    pub category: String,
+}
+
+/// The elements of an IFC file in glTF node order. The glTF export writes one mesh node per
+/// element in this same order, so a viewer can map a picked node back to an element id. That
+/// is why the engine's export needs no element ids of its own.
+pub fn element_index(ifc_text: &str) -> Result<Vec<ElementEntry>, ExportError> {
+    let doc = tpt_c_ifc::parse(ifc_text).map_err(|e| ExportError::Ifc(e.to_string()))?;
+    let project = tpt_c_ifc::to_model(&doc).map_err(|e| ExportError::Ifc(e.to_string()))?;
+    let info: HashMap<_, _> = project
+        .elements
+        .iter()
+        .map(|e| (e.id, (e.name.clone(), e.category.clone())))
+        .collect();
+    Ok(tpt_c_ifc::element_meshes(&doc)
+        .iter()
+        .enumerate()
+        .map(|(index, m)| {
+            let (name, category) = info
+                .get(&m.element)
+                .cloned()
+                .unwrap_or_else(|| ("element".to_string(), "unknown".to_string()));
+            ElementEntry {
+                index,
+                element: m.element.to_string(),
+                name,
+                category,
+            }
+        })
+        .collect())
+}
+
+/// The element index as JSON: `[{"index", "element", "name", "category"}, ...]`.
+pub fn element_index_json(entries: &[ElementEntry]) -> String {
+    nanojson::stringify_as(|s| {
+        s.array_begin()?;
+        for e in entries {
+            s.object_begin()?;
+            s.member("index")?;
+            s.unsigned(e.index as u64)?;
+            for (key, value) in [
+                ("element", &e.element),
+                ("name", &e.name),
+                ("category", &e.category),
+            ] {
+                s.member(key)?;
+                s.string(value)?;
+            }
+            s.object_end()?;
+        }
+        s.array_end()
+    })
+    .expect("element index always encodes")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -183,5 +245,39 @@ mod tests {
         let big = Bytes::from(vec![b' '; CACHE_MAX_BYTES + 1]);
         cache.insert("big", big);
         assert!(cache.get("big").is_none());
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+
+    const WITH_GEOMETRY: &str = include_str!("../tests/fixtures/extruded-walls-openings.ifc");
+
+    #[test]
+    fn element_index_follows_the_gltf_node_order() {
+        let entries = element_index(WITH_GEOMETRY).expect("indexes");
+        assert!(!entries.is_empty());
+        let gltf = export(WITH_GEOMETRY).expect("exports");
+        // One mesh node per element, and the node names appear in the same order.
+        // The export is pretty-printed: `"mesh": 0` and `"name": "..."`.
+        assert_eq!(gltf.matches("\"mesh\": ").count(), entries.len());
+        let mut at = 0;
+        for e in &entries {
+            let found = gltf[at..].find(&format!("\"name\": \"{}\"", e.name));
+            let pos = found.unwrap_or_else(|| panic!("{} not in order", e.name));
+            at += pos + 1;
+        }
+        for (i, e) in entries.iter().enumerate() {
+            assert_eq!(e.index, i);
+        }
+    }
+
+    #[test]
+    fn element_index_json_lists_ids_and_names() {
+        let entries = element_index(WITH_GEOMETRY).unwrap();
+        let text = element_index_json(&entries[..1]);
+        assert!(text.starts_with(r#"[{"index":0,"element":""#), "{text}");
+        assert!(text.contains(&format!(r#""name":"{}""#, entries[0].name)));
     }
 }

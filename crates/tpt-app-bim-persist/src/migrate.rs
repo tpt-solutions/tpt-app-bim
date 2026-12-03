@@ -68,6 +68,10 @@ pub const MIGRATIONS: &[Migration] = &[
         version: "0011_issue_viewpoint",
         sql: include_str!("../../../migrations/0011_issue_viewpoint.sql"),
     },
+    Migration {
+        version: "0012_rule_sets",
+        sql: include_str!("../../../migrations/0012_rule_sets.sql"),
+    },
 ];
 
 /// Advisory lock key for migration runs. Arbitrary, but fixed across releases.
@@ -186,5 +190,65 @@ mod tests {
                 m.version
             );
         }
+    }
+}
+
+/// Tables the application role reads and writes. `schema_migrations` is not one of them.
+pub const APP_TABLES: &[&str] = &[
+    "projects",
+    "models",
+    "clash_checks",
+    "clash_approvals",
+    "issues",
+    "rule_sets",
+];
+
+/// The grants the application role needs after the migrations have run (ADR-0005, runbook
+/// *Database grants*). The role name is checked before it is put into SQL.
+pub fn app_role_grants(role: &str) -> Result<String, String> {
+    let plain = !role.is_empty()
+        && role.len() <= 63
+        && role
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !role.as_bytes()[0].is_ascii_digit();
+    if !plain {
+        return Err(format!(
+            "`{role}` is not a plain role name: lowercase letters, digits and underscores, not starting with a digit"
+        ));
+    }
+    Ok(format!(
+        "GRANT USAGE ON SCHEMA public TO {role};\n\
+         GRANT SELECT, INSERT, UPDATE, DELETE ON {} TO {role};\n\
+         GRANT EXECUTE ON FUNCTION recover_unfinished_clash_checks() TO {role};\n",
+        APP_TABLES.join(", ")
+    ))
+}
+
+#[cfg(test)]
+mod grant_tests {
+    use super::*;
+
+    #[test]
+    fn grants_name_only_the_application_tables() {
+        let sql = app_role_grants("tpt_app").unwrap();
+        assert!(sql.contains("GRANT SELECT, INSERT, UPDATE, DELETE ON projects, models, clash_checks, clash_approvals, issues, rule_sets TO tpt_app;"));
+        assert!(!sql.contains("schema_migrations"));
+        assert!(sql.contains("EXECUTE ON FUNCTION recover_unfinished_clash_checks() TO tpt_app"));
+    }
+
+    #[test]
+    fn role_names_are_checked_before_use_in_sql() {
+        for bad in [
+            "",
+            "Tpt_App",
+            "tpt-app",
+            "1app",
+            "app; DROP TABLE projects",
+            "a b",
+        ] {
+            assert!(app_role_grants(bad).is_err(), "{bad} should be refused");
+        }
+        assert!(app_role_grants("tpt_app_2").is_ok());
     }
 }

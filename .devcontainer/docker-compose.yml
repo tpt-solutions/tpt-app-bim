@@ -1,0 +1,23 @@
+services:
+  dev:
+    image: mcr.microsoft.com/devcontainers/rust:1-bookworm
+    volumes:
+      - ..:/workspaces/tpt-app-bim:cached
+    command: sleep infinity
+    depends_on:
+      - db
+
+  # Disposable development database. The init script creates the owner and app roles that
+  # the server and `migrate` expect (ADR-0005). Passwords here are for this container only.
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: tpt
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    volumes:
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+      - dbdata:/var/lib/postgresql/data
+
+volumes:
+  dbdata:

@@ -41,7 +41,10 @@ use crate::clash;
 use crate::clash_queue::{ClashJob, ClashQueue};
 use crate::gltf::GltfCache;
 use crate::payload::{clashes_to_json, ClashCreate, ClashResponse, Viewpoint};
-use crate::store::{ApprovalRepo, ClashApproval, ClashRecord, ClashRepo, UnfinishedClash};
+use crate::store::{
+    ApprovalRepo, ClashApproval, ClashRecord, ClashRepo, NewRuleSet, RuleSetRecord, RuleSetRepo,
+    UnfinishedClash,
+};
 
 /// Largest clash tolerance accepted, in metres.
 pub const MAX_CLASH_TOLERANCE_M: f64 = 1.0;
@@ -65,6 +68,7 @@ pub trait Services: Send + Sync {
     type Issues: IssueRepo;
     type Clashes: ClashRepo;
     type Approvals: ApprovalRepo;
+    type RuleSets: RuleSetRepo;
 
     fn validator(&self) -> &Validator;
     fn blobs(&self) -> &Self::Blobs;
@@ -73,6 +77,7 @@ pub trait Services: Send + Sync {
     fn issues(&self) -> &Self::Issues;
     fn clashes(&self) -> &Self::Clashes;
     fn approvals(&self) -> &Self::Approvals;
+    fn rule_sets(&self) -> &Self::RuleSets;
     /// A fresh id as a lowercase UUID string.
     fn new_id(&self) -> String;
     /// Current time, seconds since the Unix epoch.
@@ -101,12 +106,17 @@ impl Services for Unconfigured {
     type Issues = Unconfigured;
     type Clashes = Unconfigured;
     type Approvals = Unconfigured;
+    type RuleSets = Unconfigured;
 
     fn clashes(&self) -> &Self::Clashes {
         match *self {}
     }
 
     fn approvals(&self) -> &Self::Approvals {
+        match *self {}
+    }
+
+    fn rule_sets(&self) -> &Self::RuleSets {
         match *self {}
     }
 
@@ -164,6 +174,18 @@ impl ModelRepo for Unconfigured {
         match *self {}
     }
     async fn list(&self, _t: &str, _p: &str) -> Result<Vec<ModelRecord>, RepoError> {
+        match *self {}
+    }
+}
+
+impl RuleSetRepo for Unconfigured {
+    async fn insert(&self, _t: &str, _r: &NewRuleSet) -> Result<RuleSetRecord, RepoError> {
+        match *self {}
+    }
+    async fn list(&self, _t: &str, _p: &str) -> Result<Vec<RuleSetRecord>, RepoError> {
+        match *self {}
+    }
+    async fn get(&self, _t: &str, _id: &str) -> Result<Option<RuleSetRecord>, RepoError> {
         match *self {}
     }
 }
@@ -278,6 +300,15 @@ where
         };
     };
 
+    if method == Method::GET {
+        if let ["api", "v1", "projects", pid, "sync"] = segments.as_slice() {
+            if !is_uuid(pid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            return sync_upgrade(svc, req, pid).await;
+        }
+    }
+
     match (&method, segments.as_slice()) {
         (&Method::POST, ["api", "v1", "projects"]) => {
             let Some(tenant) = authenticate(svc, req.headers()) else {
@@ -382,6 +413,15 @@ where
             };
             export_container(svc, &tenant, pid).await
         }
+        (&Method::GET, ["api", "v1", "projects", pid, "models", mid, "elements"]) => {
+            if !is_uuid(pid) || !is_uuid(mid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            model_elements(svc, &tenant, pid, mid).await
+        }
         (&Method::GET, ["api", "v1", "projects", pid, "models", mid, "gltf"]) => {
             if !is_uuid(pid) || !is_uuid(mid) {
                 return error(StatusCode::BAD_REQUEST, "bad_id");
@@ -390,6 +430,33 @@ where
                 return unauthorized();
             };
             model_gltf(svc, &tenant, mid).await
+        }
+        (&Method::POST, ["api", "v1", "projects", pid, "rule-sets"]) => {
+            if !is_uuid(pid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(caller) = authenticate_caller(svc, req.headers()) else {
+                return unauthorized();
+            };
+            store_rule_set(svc, &caller, pid, req.into_body()).await
+        }
+        (&Method::GET, ["api", "v1", "projects", pid, "rule-sets"]) => {
+            if !is_uuid(pid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            list_rule_sets(svc, &tenant, pid).await
+        }
+        (&Method::POST, ["api", "v1", "projects", pid, "models", mid, "compliance", rid]) => {
+            if !is_uuid(pid) || !is_uuid(mid) || !is_uuid(rid) {
+                return error(StatusCode::BAD_REQUEST, "bad_id");
+            }
+            let Some(tenant) = authenticate(svc, req.headers()) else {
+                return unauthorized();
+            };
+            model_compliance_stored(svc, &tenant, pid, mid, rid).await
         }
         (&Method::POST, ["api", "v1", "projects", pid, "models", mid, "compliance"]) => {
             if !is_uuid(pid) || !is_uuid(mid) {
@@ -507,6 +574,11 @@ pub(crate) fn authenticate_caller<S: Services>(svc: &S, headers: &HeaderMap) -> 
     let token = value
         .strip_prefix("Bearer ")
         .or_else(|| value.strip_prefix("bearer "))?;
+    caller_from_token(svc, token)
+}
+
+/// Verify a bearer token and read its tenant and user.
+pub(crate) fn caller_from_token<S: Services>(svc: &S, token: &str) -> Option<Caller> {
     let claims: Claims = svc.validator().verify(token, svc.now_unix()).ok()?;
     if !is_uuid(&claims.tenant_id) || !is_uuid(&claims.sub) {
         return None;
@@ -515,6 +587,76 @@ pub(crate) fn authenticate_caller<S: Services>(svc: &S, headers: &HeaderMap) -> 
         tenant: claims.tenant_id,
         user: claims.sub,
     })
+}
+
+/// `GET .../projects/{pid}/sync`: switch to the live-updates WebSocket (ADR-0020). The client
+/// offers `tpt.sync` and `bearer.<token>` as subprotocols. The token is checked here, before the
+/// switch, and the project must belong to the token's tenant.
+async fn sync_upgrade<S: Services, B>(
+    svc: &S,
+    req: Request<B>,
+    project_id: &str,
+) -> Response<Full<Bytes>>
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+{
+    let headers = req.headers();
+    let header_text = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string)
+    };
+    let connection_upgrades = header_text("connection")
+        .map(|v| {
+            v.split(',')
+                .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
+        })
+        .unwrap_or(false);
+    let is_websocket = header_text("upgrade").is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+    let version_13 = header_text("sec-websocket-version").as_deref() == Some("13");
+    let key = header_text("sec-websocket-key").filter(|k| crate::sync::is_valid_client_key(k));
+    let (Some(key), true) = (key, connection_upgrades && is_websocket && version_13) else {
+        return error_with(
+            StatusCode::BAD_REQUEST,
+            "bad_upgrade",
+            "a WebSocket upgrade is required",
+        );
+    };
+    let token = header_text("sec-websocket-protocol").and_then(|offered| {
+        offered
+            .split(',')
+            .map(str::trim)
+            .find_map(|p| p.strip_prefix("bearer.").map(str::to_string))
+    });
+    let Some(caller) = token.as_deref().and_then(|t| caller_from_token(svc, t)) else {
+        return unauthorized();
+    };
+    match svc.projects().get(&caller.tenant, project_id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return error(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => return repo_error(e),
+    }
+
+    let accept = crate::sync::accept_key(&key);
+    let on_upgrade = hyper::upgrade::on(req);
+    let project = project_id.to_string();
+    tokio::spawn(async move {
+        match on_upgrade.await {
+            Ok(upgraded) => {
+                crate::sync::serve(hyper_util::rt::TokioIo::new(upgraded), project).await;
+            }
+            Err(e) => eprintln!("sync: upgrade failed: {e}"),
+        }
+    });
+    Response::builder()
+        .status(StatusCode::SWITCHING_PROTOCOLS)
+        .header(header::UPGRADE, "websocket")
+        .header(header::CONNECTION, "Upgrade")
+        .header("sec-websocket-accept", accept)
+        .header("sec-websocket-protocol", crate::sync::SUBPROTOCOL)
+        .body(Full::new(Bytes::new()))
+        .expect("static response parts are valid")
 }
 
 /// Tenant only, for routes that do not need the user.
@@ -661,7 +803,10 @@ where
     }
 
     match svc.models().mark_ready(tenant, &model_id).await {
-        Ok(()) => json(StatusCode::CREATED, model_response(record).to_json()),
+        Ok(()) => {
+            crate::sync::announce("model.ready", project_id, &model_id);
+            json(StatusCode::CREATED, model_response(record).to_json())
+        }
         Err(e) => {
             // The blob exists but the row is still pending. The sweep removes both after the grace period.
             eprintln!("model {model_id} left pending after upload: mark_ready failed: {e:?}");
@@ -801,7 +946,10 @@ where
         return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
     }
     match svc.issues().insert(&caller.tenant, &new).await {
-        Ok(record) => json(StatusCode::CREATED, issue_response(record).to_json()),
+        Ok(record) => {
+            crate::sync::announce("issue.created", project_id, &record.id);
+            json(StatusCode::CREATED, issue_response(record).to_json())
+        }
         Err(e) => repo_error(e),
     }
 }
@@ -880,7 +1028,10 @@ where
         assigned_to: input.assigned_to,
     };
     match svc.issues().update(tenant, issue_id, &patch).await {
-        Ok(record) => json(StatusCode::OK, issue_response(record).to_json()),
+        Ok(record) => {
+            crate::sync::announce("issue.updated", &record.project_id, &record.id);
+            json(StatusCode::OK, issue_response(record).to_json())
+        }
         Err(e) => repo_error(e),
     }
 }
@@ -1270,6 +1421,7 @@ pub(crate) async fn process_clash_job<S: Services>(svc: &S, job: ClashJob) {
                 Some("the check could not be completed"),
             )
             .await;
+        crate::sync::announce("clash.failed", &record.project_id, &id);
     }
 }
 
@@ -1308,10 +1460,15 @@ async fn run_clash<S: Services>(
         .put(&result_key, Bytes::from(document))
         .await
         .map_err(|BlobError(m)| m)?;
-    svc.clashes()
+    let done = svc
+        .clashes()
         .set_status(tenant, &record.id, "completed", Some(&result_key), None)
         .await
-        .map_err(|e| format!("{e:?}"))
+        .map_err(|e| format!("{e:?}"));
+    if done.is_ok() {
+        crate::sync::announce("clash.completed", &record.project_id, &record.id);
+    }
+    done
 }
 
 /// The stored result document of a completed check.
@@ -1405,8 +1562,7 @@ async fn stored_ifc<S: Services>(
     })
 }
 
-/// `POST .../models/{mid}/compliance`: run a declarative rule set over one model (ADR-0014).
-/// The body is the rule set JSON. It runs inside the request, on a blocking thread.
+/// `POST .../models/{mid}/compliance`: run a rule set sent in the body over one model (ADR-0014).
 async fn model_compliance<S, B>(
     svc: &S,
     tenant: &str,
@@ -1433,6 +1589,36 @@ where
             )
         }
     };
+    run_compliance(svc, tenant, project_id, model_id, rule_set).await
+}
+
+/// `POST .../models/{mid}/compliance/{rid}`: run a stored rule set over one model (ADR-0019).
+async fn model_compliance_stored<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    model_id: &str,
+    rule_id: &str,
+) -> Response<Full<Bytes>> {
+    let rule = match svc.rule_sets().get(tenant, rule_id).await {
+        Ok(Some(r)) if r.project_id == project_id => r,
+        Ok(_) => return error(StatusCode::NOT_FOUND, "not_found"),
+        Err(e) => return repo_error(e),
+    };
+    match rule.body {
+        Some(text) => run_compliance(svc, tenant, project_id, model_id, text).await,
+        None => error(StatusCode::INTERNAL_SERVER_ERROR, "internal"),
+    }
+}
+
+/// Run a rule set over one model of the project, on a blocking thread.
+async fn run_compliance<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    model_id: &str,
+    rule_set: String,
+) -> Response<Full<Bytes>> {
     let record = match model_in_project(svc, tenant, project_id, model_id).await {
         Ok(r) => r,
         Err(resp) => return *resp,
@@ -1457,6 +1643,95 @@ where
     }
 }
 
+/// Longest rule set id and version accepted for storage, in characters.
+pub const MAX_RULE_SET_ID_CHARS: usize = 200;
+pub const MAX_RULE_SET_VERSION_CHARS: usize = 50;
+
+/// `POST .../rule-sets`: validate a rule set (the same checks as a compliance run) and store it as a
+/// version. A version is never replaced: storing the same id and version again is `409`.
+async fn store_rule_set<S, B>(
+    svc: &S,
+    caller: &Caller,
+    project_id: &str,
+    body: B,
+) -> Response<Full<Bytes>>
+where
+    S: Services,
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let bytes = match read_body(body, analysis::MAX_RULE_SET_BYTES).await {
+        Ok(b) => b,
+        Err(resp) => return *resp,
+    };
+    let text = match String::from_utf8(bytes.to_vec()) {
+        Ok(t) => t,
+        Err(_) => {
+            return error_with(
+                StatusCode::BAD_REQUEST,
+                "invalid_body",
+                "the rule set must be UTF-8",
+            )
+        }
+    };
+    let info = match analysis::validate_rule_set(&text) {
+        Ok(info) => info,
+        Err(AnalysisError::InvalidRuleSet(m)) => {
+            return error_with(StatusCode::UNPROCESSABLE_ENTITY, "invalid_rule_set", &m)
+        }
+        Err(e) => {
+            eprintln!("rule set: {e}");
+            return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+        }
+    };
+    if info.rule_set_id.is_empty() || info.rule_set_id.chars().count() > MAX_RULE_SET_ID_CHARS {
+        return error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_rule_set",
+            "meta.id must be 1 to 200 characters",
+        );
+    }
+    if info.version.is_empty() || info.version.chars().count() > MAX_RULE_SET_VERSION_CHARS {
+        return error_with(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_rule_set",
+            "meta.version must be 1 to 50 characters",
+        );
+    }
+    let new = NewRuleSet {
+        id: svc.new_id(),
+        project_id: project_id.to_string(),
+        rule_set_id: info.rule_set_id,
+        version: info.version,
+        title: info.title,
+        source: info.source,
+        body: text,
+        created_by: caller.user.clone(),
+    };
+    if !is_uuid(&new.id) {
+        return error(StatusCode::INTERNAL_SERVER_ERROR, "internal");
+    }
+    match svc.rule_sets().insert(&caller.tenant, &new).await {
+        Ok(record) => json(
+            StatusCode::CREATED,
+            crate::payload::rule_set_to_json(&record),
+        ),
+        Err(e) => repo_error(e),
+    }
+}
+
+/// `GET .../rule-sets`: the project's stored rule set versions, without bodies.
+async fn list_rule_sets<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+) -> Response<Full<Bytes>> {
+    match svc.rule_sets().list(tenant, project_id).await {
+        Ok(items) => json(StatusCode::OK, crate::payload::rule_sets_to_json(&items)),
+        Err(e) => repo_error(e),
+    }
+}
+
 /// `GET .../models/{base}/diff/{compare}`: what changed between two models of one project
 /// (ADR-0015).
 async fn model_diff<S: Services>(
@@ -1474,6 +1749,17 @@ async fn model_diff<S: Services>(
         Ok(r) => r,
         Err(resp) => return *resp,
     };
+    // Both files are immutable, so the diff of this exact pair of files cannot change. The key
+    // is the pair of object keys, in order, under a prefix the glTF entries do not use.
+    let cache = svc.gltf_cache();
+    let cache_key = format!("diff:{}|{}", base.object_key, compare.object_key);
+    if let Some(hit) = cache.get(&cache_key) {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(hit))
+            .expect("static response parts are valid");
+    }
     let base_ifc = match stored_ifc(svc, &base).await {
         Ok(t) => t,
         Err(resp) => return *resp,
@@ -1484,13 +1770,67 @@ async fn model_diff<S: Services>(
     };
     match tokio::task::spawn_blocking(move || analysis::diff_models(&base_ifc, &compare_ifc)).await
     {
-        Ok(Ok(diff)) => json(StatusCode::OK, analysis::diff_json(&diff)),
+        Ok(Ok(diff)) => {
+            let body = Bytes::from(analysis::diff_json(&diff));
+            cache.insert(&cache_key, body.clone());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(body))
+                .expect("static response parts are valid")
+        }
         Ok(Err(e)) => {
             eprintln!("diff {base_id} {compare_id}: {e}");
             error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
         }
         Err(e) => {
             eprintln!("diff {base_id} {compare_id}: task failed: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+    }
+}
+
+async fn model_elements<S: Services>(
+    svc: &S,
+    tenant: &str,
+    project_id: &str,
+    model_id: &str,
+) -> Response<Full<Bytes>> {
+    let record = match model_in_project(svc, tenant, project_id, model_id).await {
+        Ok(r) => r,
+        Err(resp) => return *resp,
+    };
+    // The index is built from the stored file, which is never rewritten, so a cached entry cannot
+    // go stale. The prefix keeps it apart from the glTF entry for the same object.
+    let cache = svc.gltf_cache();
+    let cache_key = format!("elements:{}", record.object_key);
+    if let Some(hit) = cache.get(&cache_key) {
+        return Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Full::new(hit))
+            .expect("static response parts are valid");
+    }
+    let ifc = match stored_ifc(svc, &record).await {
+        Ok(t) => t,
+        Err(resp) => return *resp,
+    };
+    match tokio::task::spawn_blocking(move || crate::gltf::element_index(&ifc)).await {
+        Ok(Ok(entries)) => {
+            let body = Bytes::from(crate::gltf::element_index_json(&entries));
+            cache.insert(&cache_key, body.clone());
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(body))
+                .expect("static response parts are valid")
+        }
+        Ok(Err(e)) => {
+            eprintln!("elements: model {model_id}: {e}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
+        }
+        Err(e) => {
+            eprintln!("elements: model {model_id}: task failed: {e}");
             error(StatusCode::INTERNAL_SERVER_ERROR, "internal")
         }
     }

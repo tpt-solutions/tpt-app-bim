@@ -229,12 +229,25 @@ pub struct Camera {
     pub distance: f64,
 }
 
-/// An element the reviewer had selected. The glTF export does not carry element ids yet, so a
-/// selection is recorded by name and category (todo.md).
+/// An element the reviewer had selected, by name and category, and by element id when the viewer
+/// knew it (from the model's element index, ADR-0018).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedElement {
     pub name: String,
     pub category: String,
+    pub element: Option<String>,
+}
+
+/// True for the 8-4-4-4-12 hex form of an id.
+fn is_element_id(s: &str) -> bool {
+    s.len() == 36
+        && s.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        })
 }
 
 /// What the reviewer saw when the issue was raised (ADR-0017).
@@ -277,6 +290,13 @@ impl Viewpoint {
                 return Err(PayloadError(
                     "viewpoint.selected names are at most 200 characters".into(),
                 ));
+            }
+            if let Some(id) = &e.element {
+                if !is_element_id(id) {
+                    return Err(PayloadError(
+                        "viewpoint.selected element must be an id".into(),
+                    ));
+                }
             }
         }
         Ok(())
@@ -399,18 +419,23 @@ fn parse_camera(p: &mut nanojson::Parser<'_, '_>) -> Result<Camera, nanojson::Pa
 fn parse_selected(
     p: &mut nanojson::Parser<'_, '_>,
 ) -> Result<SelectedElement, nanojson::ParseError> {
-    let (mut name, mut category) = (None, None);
+    let (mut name, mut category, mut element) = (None, None, None);
     p.object_begin()?;
     while let Some(key) = p.member_decoded()?.map(str::to_owned) {
         match key.as_str() {
             "name" => name = Some(p.string()?.to_owned()),
             "category" => category = Some(p.string()?.to_owned()),
+            "element" => element = nullable_string(p)?,
             _ => return Err(p.unknown_field()),
         }
     }
     p.object_end()?;
     match (name, category) {
-        (Some(name), Some(category)) => Ok(SelectedElement { name, category }),
+        (Some(name), Some(category)) => Ok(SelectedElement {
+            name,
+            category,
+            element,
+        }),
         _ => Err(p.unknown_field()),
     }
 }
@@ -493,6 +518,11 @@ fn write_viewpoint<W: nanojson::Write>(
         s.string(&e.name)?;
         s.member("category")?;
         s.string(&e.category)?;
+        s.member("element")?;
+        match &e.element {
+            Some(id) => s.string(id)?,
+            None => s.null()?,
+        }
         s.object_end()?;
     }
     s.array_end()?;
@@ -879,6 +909,44 @@ impl ApprovalInput {
     }
 }
 
+/// One stored rule set version as the API returns it. Bodies are not returned.
+pub fn rule_set_to_json(r: &crate::store::RuleSetRecord) -> String {
+    nanojson::stringify_as(|s| write_rule_set(s, r)).expect("rule set always encodes")
+}
+
+/// A list of stored rule set versions as a JSON array.
+pub fn rule_sets_to_json(items: &[crate::store::RuleSetRecord]) -> String {
+    nanojson::stringify_as(|s| {
+        s.array_begin()?;
+        for item in items {
+            write_rule_set(s, item)?;
+        }
+        s.array_end()
+    })
+    .expect("rule set list always encodes")
+}
+
+fn write_rule_set<W: nanojson::Write>(
+    s: &mut nanojson::Serializer<W>,
+    r: &crate::store::RuleSetRecord,
+) -> Result<(), nanojson::SerializeError<W::Error>> {
+    s.object_begin()?;
+    for (key, value) in [
+        ("id", &r.id),
+        ("project_id", &r.project_id),
+        ("rule_set_id", &r.rule_set_id),
+        ("version", &r.version),
+        ("title", &r.title),
+        ("source", &r.source),
+        ("created_by", &r.created_by),
+        ("created_at", &r.created_at),
+    ] {
+        s.member(key)?;
+        s.string(value)?;
+    }
+    s.object_end()
+}
+
 /// One clash approval as the API returns it.
 pub fn approval_to_json(a: &ClashApproval) -> String {
     nanojson::stringify_as(|s| write_approval(s, a)).expect("approval always encodes")
@@ -943,6 +1011,7 @@ mod viewpoint_tests {
             vec![SelectedElement {
                 name: "Door D1".into(),
                 category: "Door".into(),
+                element: None,
             }]
         );
         let stored = vp.to_json();

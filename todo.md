@@ -213,11 +213,13 @@ Deliverable: clash job queue, BCF issue UI, WebSocket sync, e2e clash→issue→
 - [ ] BCF issue creation from viewpoints (needs the viewer, Phase 2.3)
 - [x] Issue UI: list, create, detail, status transitions (open | in_progress | resolved | closed). `apps/tpt-app-bim-web/src/issues.js`. Checked in headless Chrome against a mock API (create, list, PATCH on status change). Not yet checked against the real server and database. Title and assignee editing are not in the UI
 
-### 3.3 WebSocket sync
-- [ ] `tpt-app-bim-sync` crate (tokio-tungstenite, MIT-only)
-- [ ] `ws://host/api/v1/projects/:pid/sync` with auth
-- [ ] Channels: BCF issue updates, model change notifications, presence
-- [ ] Reconnect and presence handling
+### 3.3 WebSocket sync (ADR-0020)
+- [x] WebSocket in `tpt-app-bim-api::sync`, served by hyper. The `tpt-app-bim-sync` scaffold crate is not used. tokio-tungstenite was not added: the framing is small and is tested directly, and it avoids a new dependency tree
+- [x] `GET /api/v1/projects/:pid/sync` with auth: the token is offered as the subprotocol `bearer.<token>`, checked before the switch, and the project must be the tenant's
+- [x] Channels per project: issue created and updated, model ready, clash completed and failed. Checked end to end against a running server and in the browser check
+- [x] Reconnect with backoff (`src/sync.js`), and `resync` when a client falls behind
+- [ ] Presence: not built. It needs per-user state and is out of scope for this version
+- [ ] Several replicas: each process pushes only to its own clients. A shared broker (for example Postgres LISTEN/NOTIFY) is needed for that
 
 ### 3.4 End-to-end
 - [x] e2e test: clash → issue → resolve. Handler-level, against fakes (`clash_to_issue_to_resolved_end_to_end`). Issues are not linked to clash checks in storage, so the test checks the steps in sequence plus the tenant boundary
@@ -282,30 +284,37 @@ Deliverable: perf for large models, security audit, docs, beta release.
 Built in this pass (API and tests; see the ADRs for the decisions)
 
 - [x] Clash approvals (ADR-0016). `PUT`/`GET`/`DELETE .../clash-approvals`, and results carry `approved` and `approval_reason`. Keyed by the element pair, so it survives re-uploads
-  - [ ] Web app clash panel: list the pairs, approve with a reason, show approved pairs. The web app has no clash UI yet (see Phase 3.1, visualization)
+  - [x] Web app review panel (`src/reviewpanel.js`): run a check between two models, list the pairs, approve with a reason, withdraw. Checked in the browser run
+  - [x] Highlight clash pairs in the 3D view. The model's element index maps glTF nodes to element ids (`GET .../models/{mid}/elements`, ADR-0018). "Show in 3D" in the review panel. Checked in the browser run
 - [x] Issues keep the view they were raised from (ADR-0017). Optional `viewpoint` on `POST .../issues` (camera, section, selection), shown in the issue detail. A "Raise issue from this view" button in the 3D panel
-  - [ ] Element ids in glTF nodes. The engine's `export_meshes` writes only name and category, so selection is stored by name and category. Needs an engine change to write the element id in `extras`, then the viewpoint can hold ids
+  - [x] Element ids for picked elements. Solved in the API, without an engine change: the element index (ADR-0018) gives each node its id. A picked element carries its id into an issue's viewpoint. The engine could still write ids in node `extras`; that is optional now
   - [ ] Snapshot image for the viewpoint (a blob write and a larger request)
-  - [ ] BCF export of viewpoints. The engine's `BcfViewpoint` has only guid, description and snapshot, so the camera needs a richer writer (VisualizationInfo)
+  - [x] BCF export of the camera as a VisualizationInfo (ADR-0021). Written from the BCF 2.1 layout and checked against the engine's markup reader. Not yet opened in a BCF viewer
+  - [ ] BCF selections: need the IFC GlobalId stored with each viewer selection (ADR-0021)
 - [x] Model revision diff (ADR-0015). `GET .../models/{base}/diff/{compare}`: added, removed, moved, renamed, by element id
-  - [ ] Web app view of the diff
-  - [ ] Cache the parsed elements (two parses per request today)
+  - [x] Web app view of the diff (review panel). Checked in the browser run
+  - [x] Element index and diff results cached in the glTF cache (ADR-0018). Keys are the object keys, and each stored file is never rewritten
 - [x] Compliance over declarative rule sets (ADR-0014). `POST .../models/{mid}/compliance`, JSON rule sets with self-tests, example in `docs/rules/example-volume.json`. Replaces the plan to use `tpt-c-ids`: that crate is the identifier factory and does not read IDS
   - [ ] IDS XML import, translating IDS facets to the engine's constraints
-  - [ ] A rule library: stored, reviewed rule sets, so a caller does not write samples on every request
-  - [ ] Web app view of the report
+  - [x] Rule library (ADR-0019): stored versions, validated on upload, never replaced; run by id. The review panel saves and runs them
+  - [ ] Rule library: editing, listing with bodies, and sharing across projects (out of scope for now)
+  - [x] Web app view of the report (review panel). Checked in the browser run
 
-Not started
-- [ ] Browser check of the new web pieces (viewpoint button and issue reload). The web app builds and its modules parse, but nothing has driven the page in a browser yet
+Browser checks
+- [x] Browser run of the web app against the real server and database: 15 steps, all passing (`scripts/browser-check/run.mjs`). It found a bug, fixed: two uploads of one design share element ids, so the clash check reported each element clashing with its own copy. Such pairs are now skipped, and approving one returned 422
 
 ## Tooling and adoption
 
 - [x] `scripts/check.ps1`: runs the CI gates on Windows, in CI's order. Optional tools are skipped with an install hint (`-Strict` fails instead). Passes on this machine
 - [x] `.env.example`: every server variable, with defaults and limits checked against `config.rs`
 - [x] README: quick start for the desktop script and for the bare server; layout and dev commands corrected (the web app exists; the crates are not scaffolds)
-- [ ] Pre-commit hook running `cargo fmt --check` and the SPDX check
-- [ ] Seed command for demo data (projects, a sample model, a clash pair) so the viewer and clash UI can be shown in one step
-- [ ] Browser checks in CI (the web app has no tests in CI yet)
+- [x] Pre-commit hook (`scripts/hooks/pre-commit`, enable with `git config core.hooksPath scripts/hooks`): `cargo fmt --check` and the SPDX headers, on staged Rust files
+- [x] Dev container (`.devcontainer/`): Rust and Node tooling, a PostgreSQL service with the owner and app roles, and the local blob folder. Written to the documented format and its JSON parsed. Not built or started here, so it is unverified
+- [x] `tpt-app-bim-server doctor`: configuration, database role, migrations, app-role grants, blob store writes. One line per check, non-zero exit on failure
+- [x] Grants in the migrate step: `TPT_APP_ROLE=<role> tpt-app-bim-server migrate` grants the application tables and the recovery function. Exact tables only, not `schema_migrations`
+- [x] Seed command: `tpt-app-bim-server seed` creates a demo project with two models and a finished clash check, through the HTTP handler. Run it with the database and blob store configured
+- [x] Browser check as a script (`scripts/browser-check/run.mjs`), no dependencies. Not in CI yet: CI would need Chrome, the database, the server and the web app started together
+- [ ] Browser check in CI
 
 ## Cross-cutting (ongoing)
 

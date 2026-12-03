@@ -91,6 +91,8 @@ export class Viewer {
     this.dist = 2;
     this.section = null;
     this.selected = -1;
+    /** Part indices highlighted from outside the viewer (for example a clash pair). */
+    this.marked = new Set();
     /** @type {((part: any | null) => void) | null} */
     this.onSelect = null;
     this.pickTarget = null;
@@ -101,6 +103,20 @@ export class Viewer {
    * Upload parts from gltf.readParts and frame the model.
    * @param {{name: string, category: string, positions: Float32Array, indices: Uint32Array, min: number[], max: number[]}[]} parts
    */
+  /**
+   * Highlight parts by index, for example the two elements of a clash pair. Replaces any earlier
+   * marks. Indices outside the loaded parts are ignored.
+   * @param {number[]} indices
+   */
+  mark(indices) {
+    this.marked = new Set(indices.filter((i) => i >= 0 && i < this.parts.length));
+    this.render();
+  }
+
+  clearMarks() {
+    this.mark([]);
+  }
+
   load(parts) {
     const gl = this.gl;
     for (const p of this.parts) {
@@ -131,6 +147,7 @@ export class Viewer {
       };
     });
     this.selected = -1;
+    this.marked = new Set();
     this.computeBounds(parts);
     this.frame();
   }
@@ -209,7 +226,8 @@ export class Viewer {
     const highlightLoc = gl.getUniformLocation(this.shade, "uHighlight");
     for (const item of this.parts) {
       gl.uniform3fv(colorLoc, item.color);
-      gl.uniform1f(highlightLoc, item.id - 1 === this.selected ? 1 : 0);
+      const lit = item.id - 1 === this.selected || this.marked.has(item.id - 1);
+      gl.uniform1f(highlightLoc, lit ? 1 : 0);
       gl.bindVertexArray(item.vao);
       gl.drawElements(gl.TRIANGLES, item.count, gl.UNSIGNED_INT, 0);
     }

@@ -12,8 +12,8 @@ use tpt_app_bim_api::{
     clash_queue::{ClashJob, ClashQueue},
     store::{
         ApprovalRepo, BlobError, BlobStore, ClashApproval, ClashRecord, ClashRepo, IssuePatch,
-        IssueRecord, IssueRepo, ModelRecord, ModelRepo, NewIssue, NewModel, ProjectRecord,
-        ProjectRepo, RepoError, UnfinishedClash,
+        IssueRecord, IssueRepo, ModelRecord, ModelRepo, NewIssue, NewModel, NewRuleSet,
+        ProjectRecord, ProjectRepo, RepoError, RuleSetRecord, RuleSetRepo, UnfinishedClash,
     },
     Services,
 };
@@ -22,6 +22,7 @@ use tpt_app_bim_persist::{
     object_store::{ObjectStore, ObjectStoreConfig},
     postgres::{
         pool, ApprovalRow, ClashRow, Db, DbError, IssueRow, ModelRow, NewIssueRow, ProjectRow,
+        RuleSetRow,
     },
     sigv4::Credentials,
 };
@@ -331,12 +332,17 @@ impl Services for AppServices {
     type Issues = PgAdapter;
     type Clashes = PgAdapter;
     type Approvals = PgAdapter;
+    type RuleSets = PgAdapter;
 
     fn clashes(&self) -> &PgAdapter {
         &self.pg
     }
 
     fn approvals(&self) -> &PgAdapter {
+        &self.pg
+    }
+
+    fn rule_sets(&self) -> &PgAdapter {
         &self.pg
     }
 
@@ -521,6 +527,57 @@ impl ApprovalRepo for PgAdapter {
             .delete_approval(tenant, project_id, a_element, b_element)
             .await
             .map_err(to_repo_error)
+    }
+}
+
+impl RuleSetRepo for PgAdapter {
+    async fn insert(&self, tenant: &str, r: &NewRuleSet) -> Result<RuleSetRecord, RepoError> {
+        let id = r.id.clone();
+        self.db
+            .insert_rule_set(
+                tenant,
+                &id,
+                &r.project_id,
+                &r.rule_set_id,
+                &r.version,
+                &r.title,
+                &r.source,
+                &r.body,
+                &r.created_by,
+            )
+            .await
+            .map(rule_set_record)
+            .map_err(to_repo_error)
+    }
+
+    async fn list(&self, tenant: &str, project_id: &str) -> Result<Vec<RuleSetRecord>, RepoError> {
+        self.db
+            .list_rule_sets(tenant, project_id)
+            .await
+            .map(|rows| rows.into_iter().map(rule_set_record).collect())
+            .map_err(to_repo_error)
+    }
+
+    async fn get(&self, tenant: &str, id: &str) -> Result<Option<RuleSetRecord>, RepoError> {
+        self.db
+            .get_rule_set(tenant, id)
+            .await
+            .map(|row| row.map(rule_set_record))
+            .map_err(to_repo_error)
+    }
+}
+
+fn rule_set_record(r: RuleSetRow) -> RuleSetRecord {
+    RuleSetRecord {
+        id: r.id,
+        project_id: r.project_id,
+        rule_set_id: r.rule_set_id,
+        version: r.version,
+        title: r.title,
+        source: r.source,
+        body: r.body,
+        created_by: r.created_by,
+        created_at: r.created_at,
     }
 }
 

@@ -83,6 +83,15 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO tpt_app;
 GRANT EXECUTE ON FUNCTION recover_unfinished_clash_checks() TO tpt_app;
 ```
 
+Give the migrate command the role name and it makes these grants after the migrations:
+
+```sh
+TPT_MIGRATION_DATABASE_URL=... TPT_APP_ROLE=tpt_app tpt-app-bim-server migrate
+```
+
+The grants cover the application tables only, not `schema_migrations`. The role name is checked
+before it goes into SQL. Run `doctor` afterwards to confirm the grants.
+
 The owner role runs the migrations and must not be the app role (ADR-0005). The owner is not a
 superuser and does not have BYPASSRLS, so RLS applies to it too. `tests/sql/rls.sql` checks this
 setup.

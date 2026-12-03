@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT OR Apache-2.0
+# Pre-commit checks: Rust formatting and SPDX headers on the staged code. Enable with:
+#   git config core.hooksPath scripts/hooks
+# The full gate (clippy, tests, deny) is scripts/check.ps1 or CI. This is the quick part.
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+if git diff --cached --name-only --diff-filter=ACM | grep -q '\.rs$'; then
+    echo "pre-commit: cargo fmt --check"
+    cargo fmt --all --check || {
+        echo "pre-commit: formatting differs. Run 'cargo fmt --all' and stage the result." >&2
+        exit 1
+    }
+    echo "pre-commit: SPDX headers"
+    ./scripts/check-spdx-headers.sh
+fi
